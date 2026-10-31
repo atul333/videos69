@@ -57,6 +57,10 @@ PREMIUM_CACHE_TTL = 1
 # Premium: { user_id: (premium_until, cached_at_monotonic) }
 _prem_cache: Dict[int, Tuple[Optional[datetime], float]] = {}
 
+# Shared users cache: { user_id: username } (None if no username set)
+# Preloaded on startup. Fast in-memory lookup ensures 0 DB I/O for returning users.
+_synced_usernames: Dict[int, Optional[str]] = {}
+
 _write_lock = asyncio.Lock()
 _db_ready = False
 
@@ -96,6 +100,19 @@ CREATE TABLE IF NOT EXISTS bot_tokens (
     bot_username TEXT,
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- ── Shared users / username registry (central database) ──────────────────
+CREATE TABLE IF NOT EXISTS shared_users (
+    user_id     INTEGER PRIMARY KEY,
+    first_name  TEXT NOT NULL DEFAULT '',
+    username    TEXT,
+    joined_date TEXT NOT NULL DEFAULT (datetime('now')),
+    last_seen   TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_shared_users_username
+    ON shared_users(username)
+    WHERE username IS NOT NULL;
 """
 
 
@@ -153,6 +170,28 @@ async def init_premium_sync():
             )
         except Exception:
             pass  # Column already exists — safe to ignore
+
+        # Migrate shared_users columns if missing
+        for col_def in (
+            "first_name TEXT NOT NULL DEFAULT ''",
+            "joined_date TEXT NOT NULL DEFAULT (datetime('now'))",
+            "last_seen TEXT NOT NULL DEFAULT (datetime('now'))",
+            "updated_at TEXT NOT NULL DEFAULT (datetime('now'))"
+        ):
+            try:
+                await db.execute(f"ALTER TABLE shared_users ADD COLUMN {col_def}")
+            except Exception:
+                pass
+
+        # Preload known usernames into memory so returning users cause ZERO DB I/O
+        try:
+            async with db.execute("SELECT user_id, username FROM shared_users") as cur:
+                async for row in cur:
+                    _synced_usernames[row[0]] = row[1]
+            print(f"👥 [SharedSync] Preloaded {len(_synced_usernames)} usernames from central DB")
+        except Exception as e:
+            print(f"⚠️ [SharedSync] Could not preload usernames: {e}")
+
         await db.commit()
         await db.close()
         _db_ready = True
@@ -650,3 +689,189 @@ async def reset_expiry_notification(user_id: int):
             await db.close()
         except Exception as e:
             print(f"⚠️ [SharedSync] reset_expiry_notification error uid={user_id}: {e}")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  CENTRAL USERS / USERNAME SYNC (ZERO LOAD)
+# ══════════════════════════════════════════════════════════════════════════════
+
+async def _write_user_to_shared_db(user_id: int, username: Optional[str], first_name: Optional[str]):
+    """Background write to central DB under write lock."""
+    if not _db_ready:
+        return
+    now_iso = _ser(_now_utc())
+    async with _write_lock:
+        try:
+            db = await _open_db()
+            await db.execute("""
+                INSERT INTO shared_users (user_id, username, first_name, joined_date, last_seen, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    username   = excluded.username,
+                    first_name = excluded.first_name,
+                    last_seen  = excluded.last_seen,
+                    updated_at = excluded.updated_at
+            """, (user_id, username, first_name or "", now_iso, now_iso, now_iso))
+            await db.commit()
+            await db.close()
+        except Exception as e:
+            print(f"⚠️ [SharedSync] error saving username uid={user_id}: {e}")
+
+
+def sync_user_action_fast(user_id: int, raw_username: Optional[str], first_name: Optional[str] = "") -> None:
+    """
+    Record user action and update username in the central DB.
+    ZERO-LOAD ARCHITECTURE:
+      - If user is already in memory with the same username -> returns immediately (0ms, 0 DB I/O).
+      - If user is new or username changed -> updates memory cache immediately and fires an
+        asyncio background task to write to the central DB without blocking execution.
+    """
+    if not user_id:
+        return
+
+    # Clean username: e.g. '@name' or None if not set
+    username = f"@{raw_username.lstrip('@')}" if raw_username else None
+
+    # In-memory check: if already stored and username matches, DO NOTHING!
+    if user_id in _synced_usernames and _synced_usernames[user_id] == username:
+        return
+
+    # Update in-memory cache immediately
+    _synced_usernames[user_id] = username
+
+    # Fire background task (non-blocking, zero load on caller)
+    try:
+        loop = asyncio.get_running_loop()
+        loop.create_task(_write_user_to_shared_db(user_id, username, first_name or ""))
+    except RuntimeError:
+        pass
+
+
+async def sync_existing_users_batch(users_list: list) -> None:
+    """
+    One-time startup batch insert of existing users into shared_users.
+    Runs in background with executemany (takes ~10-20ms total).
+    """
+    if not _db_ready or not users_list:
+        return
+
+    to_insert = []
+    for u in users_list:
+        uid = u.get("user_id") if isinstance(u, dict) else getattr(u, "user_id", None)
+        if not uid:
+            continue
+        raw_uname = u.get("username") if isinstance(u, dict) else getattr(u, "username", None)
+        uname = f"@{raw_uname.lstrip('@')}" if raw_uname else None
+        fname = u.get("first_name", "") if isinstance(u, dict) else getattr(u, "first_name", "")
+        if uid not in _synced_usernames or _synced_usernames[uid] != uname:
+            _synced_usernames[uid] = uname
+            to_insert.append((uid, uname, fname))
+
+    if not to_insert:
+        return
+
+    async with _write_lock:
+        try:
+            db = await _open_db()
+            await db.executemany("""
+                INSERT INTO shared_users (user_id, username, first_name, updated_at)
+                VALUES (?, ?, ?, datetime('now'))
+                ON CONFLICT(user_id) DO UPDATE SET
+                    username   = excluded.username,
+                    first_name = excluded.first_name,
+                    updated_at = excluded.updated_at
+            """, to_insert)
+            await db.commit()
+            await db.close()
+            print(f"✅ [SharedSync] Synced {len(to_insert)} existing users to central DB")
+        except Exception as e:
+            print(f"⚠️ [SharedSync] batch sync error: {e}")
+
+
+async def load_all_shared_users() -> dict[int, dict]:
+    """Load all users from central DB shared_users table into memory."""
+    users = {}
+    if not _db_ready:
+        return users
+    try:
+        db = await _open_db()
+        db.row_factory = aiosqlite.Row
+        now_iso = _ser(_now_utc())
+        async with db.execute("SELECT * FROM shared_users") as cur:
+            async for row in cur:
+                uid = row["user_id"]
+                fname = row["first_name"] if "first_name" in row.keys() else ""
+                uname = row["username"]
+                jdate = row["joined_date"] if "joined_date" in row.keys() else now_iso
+                lseen = row["last_seen"] if "last_seen" in row.keys() else now_iso
+                users[uid] = {
+                    "user_id":     uid,
+                    "first_name":  fname,
+                    "username":    uname,
+                    "joined_date": jdate,
+                    "last_seen":   lseen,
+                }
+                _synced_usernames[uid] = uname
+        await db.close()
+    except Exception as e:
+        print(f"⚠️ [SharedSync] load_all_shared_users error: {e}")
+    return users
+
+
+async def flush_shared_users_batch(users_list: list) -> None:
+    """Batch write/update dirty users directly to central shared_users table."""
+    if not _db_ready or not users_list:
+        return
+    to_save = []
+    now_iso = _ser(_now_utc())
+    for u in users_list:
+        uid = u.get("user_id") if isinstance(u, dict) else getattr(u, "user_id", None)
+        if not uid:
+            continue
+        fname = u.get("first_name", "") if isinstance(u, dict) else getattr(u, "first_name", "")
+        uname = u.get("username") if isinstance(u, dict) else getattr(u, "username", None)
+        jdate = u.get("joined_date", now_iso) if isinstance(u, dict) else getattr(u, "joined_date", now_iso)
+        lseen = u.get("last_seen", now_iso) if isinstance(u, dict) else getattr(u, "last_seen", now_iso)
+        to_save.append((uid, uname, fname, jdate, lseen, now_iso))
+        _synced_usernames[uid] = uname
+
+    if not to_save:
+        return
+
+    async with _write_lock:
+        try:
+            db = await _open_db()
+            await db.executemany("""
+                INSERT INTO shared_users
+                    (user_id, username, first_name, joined_date, last_seen, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    username   = excluded.username,
+                    first_name = excluded.first_name,
+                    last_seen  = excluded.last_seen,
+                    updated_at = excluded.updated_at
+            """, to_save)
+            await db.commit()
+            await db.close()
+        except Exception as e:
+            print(f"⚠️ [SharedSync] flush_shared_users_batch error: {e}")
+
+
+async def delete_shared_users_batch(uids: list[int]) -> None:
+    """Delete users from central DB shared_users table."""
+    if not _db_ready or not uids:
+        return
+    for uid in uids:
+        _synced_usernames.pop(uid, None)
+    async with _write_lock:
+        try:
+            db = await _open_db()
+            await db.executemany(
+                "DELETE FROM shared_users WHERE user_id = ?",
+                [(uid,) for uid in uids]
+            )
+            await db.commit()
+            await db.close()
+            print(f"🗑️ [SharedSync] Deleted {len(uids)} users from central DB")
+        except Exception as e:
+            print(f"⚠️ [SharedSync] delete_shared_users error: {e}")
