@@ -762,40 +762,30 @@ def _is_may1_free_day() -> bool:
 
 
 async def is_premium_user_async(user_id: int) -> bool:
-    """Check premium against BOTH local state AND the shared cross-bot DB.
-    If either says the user is premium, they are treated as premium.
-    Also returns True on the May 1 2026 free-premium promotion day.
-    Shared DB check uses a 60-second cache — no DB hit on every request.
+    """Check premium against BOTH local state AND this bot's scoped DB.
+    Guarantees strict isolation: users who bought on another bot do NOT get premium here.
     """
     # May 1 free-premium day — everyone is premium, no DB needed
     if _is_may1_free_day():
         return True
-        
-    # Cross-bot shared check (cached, ≤1 DB read per user per 60 s)
-    shared = await is_premium_synced(user_id)
+
+    # 1. Fast local state check first
+    if is_premium_user(user_id):
+        return True
+
+    # 2. Check bot-scoped database (strictly for THIS bot's BOT_TOKEN)
+    shared = await is_premium_synced(user_id, bot_token=BOT_TOKEN)
     if shared:
-        # Sync the shared premium status into local state so this bot
-        # stays consistent without hitting the shared DB on every call.
         from premium_sync import get_premium_until_synced as _gpu
-        puntil = await _gpu(user_id)
+        puntil = await _gpu(user_id, bot_token=BOT_TOKEN)
         if puntil:
             if user_id not in user_states:
                 init_user_state(user_id)
             user_states[user_id]['premium_until'] = puntil
             save_user_states(user_states, _hint_uid=user_id)
-        return True
+            return True
 
-    # If shared is False, it could mean premium expired, was revoked, or DB is offline.
-    from premium_sync import _db_ready
-    if _db_ready:
-        # DB is online but user is not premium. Clear local state if it exists.
-        if user_id in user_states and user_states[user_id].get('premium_until'):
-            user_states[user_id]['premium_until'] = None
-            save_user_states(user_states, _hint_uid=user_id)
-        return False
-    else:
-        # DB is offline, fallback to fast local check
-        return is_premium_user(user_id)
+    return False
 
 
 def check_and_reset_daily_limit(user_id: int) -> bool:
@@ -830,30 +820,25 @@ def utc_to_ist(utc_time: datetime) -> datetime:
     return utc_time + _IST_OFFSET
 
 
-def grant_premium_access(user_id: int):
-    """Grant premium access for 12 hours after watching ad (local state).
-    Use grant_premium_access_async() to also sync to the shared cross-bot DB.
-    """
+def grant_premium_access(user_id: int, hours: int = PREMIUM_DURATION_HOURS):
+    """Grant premium access for specified hours in local state."""
     if user_id not in user_states:
         init_user_state(user_id)
     user_states[user_id]['premium_until'] = (
-        _now_utc() + timedelta(hours=PREMIUM_DURATION_HOURS)
+        _now_utc() + timedelta(hours=hours)
     )
     # Invalidate membership cache so next check re-evaluates premium state
     _membership_cache.pop(user_id, None)
     save_user_states(user_states, _hint_uid=user_id)
 
 
-async def grant_premium_access_async(user_id: int):
-    """Grant premium access for 12 hours in BOTH local state AND the shared
-    cross-bot DB.  Call this instead of grant_premium_access() so that ALL
-    bots on the same server see the user as premium immediately.
-    """
+async def grant_premium_access_async(user_id: int, hours: int = PREMIUM_DURATION_HOURS):
+    """Grant premium access to user for THIS bot only."""
     # 1. Write to local state (instant)
-    grant_premium_access(user_id)
-    # 2. Write to shared DB (propagates to all other bots within cache TTL)
-    await grant_premium_synced(user_id, hours=PREMIUM_DURATION_HOURS)
-    print(f"🔗 [PremiumSync] Premium synced across all bots for user {user_id}")
+    grant_premium_access(user_id, hours=hours)
+    # 2. Write to bot-scoped DB
+    await grant_premium_synced(user_id, hours=hours, bot_token=BOT_TOKEN)
+    print(f"🔗 [PremiumSync] Premium granted for user {user_id} on this bot (@{BOT_USERNAME})")
 
 
 # ── Persistent aiohttp session (created once, reused for all HTTP requests) ──────
@@ -1448,7 +1433,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Check if user already has premium (checks both local state + shared cross-bot DB)
     if await is_premium_user_async(user_id):
         # Prefer premium_until from shared DB for correct cross-bot expiry display
-        premium_until = await get_premium_until_synced(user_id) or user_states.get(user_id, {}).get('premium_until')
+        premium_until = user_states.get(user_id, {}).get('premium_until') or await get_premium_until_synced(user_id, bot_token=BOT_TOKEN)
         if premium_until is None:
             premium_until = _now_utc() + timedelta(hours=1)  # fallback
         time_remaining = premium_until - _now_utc()
@@ -1515,7 +1500,7 @@ async def buy_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Check if already premium
     if await is_premium_user_async(user_id):
-        premium_until = await get_premium_until_synced(user_id) or user_states.get(user_id, {}).get('premium_until')
+        premium_until = user_states.get(user_id, {}).get('premium_until') or await get_premium_until_synced(user_id, bot_token=BOT_TOKEN)
         if premium_until:
             expiry_ist = utc_to_ist(premium_until)
             time_remaining = premium_until - _now_utc()
@@ -1646,57 +1631,46 @@ async def admin_revoke_command(update: Update, context: ContextTypes.DEFAULT_TYP
         await update.message.reply_text("❌ Invalid user ID. Must be a number.")
         return
 
-    # Revoke from shared DB (all bots see this within cache TTL ≤60s)
-    await revoke_premium_synced(target_uid)
+    # Revoke from bot-scoped DB for THIS bot only
+    from premium_sync import revoke_premium_synced
+    await revoke_premium_synced(target_uid, bot_token=BOT_TOKEN)
 
-    # Also clear from local user_states if this bot has them
+    # Also clear from local user_states
     if target_uid in user_states:
         user_states[target_uid]['premium_until'] = None
         save_user_states(user_states, _hint_uid=target_uid)
 
-    # Invalidate premium cache so next check fetches fresh from DB
+    # Invalidate premium cache
     _invalidate_premium_cache(target_uid)
 
     await update.message.reply_text(
         f"✅ *Premium Revoked!*\n\n"
         f"👤 User ID: `{target_uid}`\n"
-        f"🗑️ Premium access removed from *all bots* immediately.\n\n"
+        f"🗑️ Premium access removed from *this bot* (@{BOT_USERNAME}) immediately.\n\n"
         f"User will see free-tier limits on their next request.",
         parse_mode='Markdown'
     )
 
-    # Broadcast notification to the user across all registered bots
-    from premium_sync import get_all_bot_tokens
-    all_tokens = await get_all_bot_tokens()
-    
-    if not all_tokens and BOT_TOKEN:
-        all_tokens = [BOT_TOKEN]
-
+    # Notify the user via THIS bot only
     user_text = (
-        "❌ *Your premium access has been revoked.*\n\n"
+        f"❌ *Your premium access on @{BOT_USERNAME} has been revoked.*\n\n"
         "If you believe this is a mistake, please contact the admin.\n"
         "You can still use the bot with the free daily limit."
     )
+    try:
+        await context.bot.send_message(
+            chat_id=target_uid,
+            text=user_text,
+            parse_mode='Markdown'
+        )
+    except Exception as e:
+        logger.error(f"Failed to send revoke notification to {target_uid}: {e}")
 
-    async with aiohttp.ClientSession() as session:
-        for tk in all_tokens:
-            try:
-                await session.post(
-                    f"https://api.telegram.org/bot{tk}/sendMessage",
-                    json={
-                        "chat_id": target_uid,
-                        "text": user_text,
-                        "parse_mode": "Markdown"
-                    }
-                )
-            except Exception as e:
-                logger.error(f"Failed to send revoke notification to {target_uid} via token {tk[:10]}...: {e}")
-
-    print(f"🗑️ [REVOKE] Admin revoked premium for uid={target_uid}")
+    print(f"🗑️ [REVOKE] Admin revoked premium for uid={target_uid} on @{BOT_USERNAME}")
 
 
 async def admin_checkpremium_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin /checkpremium <user_id> — check if a user has active premium."""
+    """Admin /checkpremium <user_id> — check if a user has active premium on THIS bot."""
     if not _is_admin(update.effective_user.id):
         await update.message.reply_text("⛔ You are not authorized to use this command.")
         return
@@ -1705,7 +1679,7 @@ async def admin_checkpremium_command(update: Update, context: ContextTypes.DEFAU
         await update.message.reply_text(
             "⚠️ *Usage:* `/checkpremium <user_id>`\n\n"
             "*Example:* `/checkpremium 7708376300`\n\n"
-            "This will show if the user has active premium and when it expires.",
+            "This will show if the user has active premium on THIS bot and when it expires.",
             parse_mode='Markdown'
         )
         return
@@ -1716,33 +1690,33 @@ async def admin_checkpremium_command(update: Update, context: ContextTypes.DEFAU
         await update.message.reply_text("❌ Invalid user ID. Must be a number.")
         return
 
-    # Check premium status
+    # Check premium status for THIS bot only
     from premium_sync import get_premium_until_synced, is_premium_synced
-    is_active = await is_premium_synced(target_uid)
-    premium_until = await get_premium_until_synced(target_uid)
+    is_active = await is_premium_synced(target_uid, bot_token=BOT_TOKEN)
+    premium_until = await get_premium_until_synced(target_uid, bot_token=BOT_TOKEN) or user_states.get(target_uid, {}).get('premium_until')
 
-    if is_active and premium_until:
+    if (is_active or (premium_until and _now_utc() < premium_until)) and premium_until:
         expiry_local = utc_to_ist(premium_until)
         await update.message.reply_text(
             f"✅ *User Has Active Premium!*\n\n"
             f"👤 User ID: `{target_uid}`\n"
             f"⏰ Expires: *{expiry_local.strftime('%d %b %Y, %I:%M %p')} IST*\n\n"
-            f"Premium is active across *all bots*.",
+            f"Premium is active on *this bot* (@{BOT_USERNAME}).",
             parse_mode='Markdown'
         )
     else:
         await update.message.reply_text(
             f"❌ *No Active Premium*\n\n"
             f"👤 User ID: `{target_uid}`\n\n"
-            f"This user does NOT have active premium access.",
+            f"This user does NOT have active premium access on @{BOT_USERNAME}.",
             parse_mode='Markdown'
         )
 
-    print(f"🔍 [CHECKPREMIUM] Admin checked premium for uid={target_uid} (active={is_active})")
+    print(f"🔍 [CHECKPREMIUM] Admin checked premium for uid={target_uid} on @{BOT_USERNAME} (active={is_active})")
 
 
 async def admin_approve_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin /approve <user_id> <days> — grant a user premium across ALL bots for specific days."""
+    """Admin /approve <user_id> <days> — grant a user premium on THIS bot for specific days."""
     if not _is_admin(update.effective_user.id):
         await update.message.reply_text("⛔ You are not authorized to use this command.")
         return
@@ -1751,7 +1725,7 @@ async def admin_approve_command(update: Update, context: ContextTypes.DEFAULT_TY
         await update.message.reply_text(
             "⚠️ *Usage:* `/approve <user_id> <number_of_days>`\n\n"
             "*Example:* `/approve 7708376300 30`\n\n"
-            "This will immediately grant premium access to the user across ALL bots.",
+            f"This will immediately grant premium access to the user on @{BOT_USERNAME}.",
             parse_mode='Markdown'
         )
         return
@@ -1767,20 +1741,19 @@ async def admin_approve_command(update: Update, context: ContextTypes.DEFAULT_TY
         await update.message.reply_text("❌ Days must be greater than 0.")
         return
 
-    # Grant premium in shared DB
+    # Grant premium in bot-scoped DB
     hours = days * 24
     from premium_sync import grant_premium_synced
-    premium_until = await grant_premium_synced(target_uid, hours=hours)
+    premium_until = await grant_premium_synced(target_uid, hours=hours, bot_token=BOT_TOKEN)
 
-    # Update local state if the user exists here
-    if target_uid in user_states:
-        user_states[target_uid]['premium_until'] = premium_until
-        save_user_states(user_states, _hint_uid=target_uid)
+    # Update local state
+    if target_uid not in user_states:
+        init_user_state(target_uid)
+    user_states[target_uid]['premium_until'] = premium_until
+    save_user_states(user_states, _hint_uid=target_uid)
 
-    # Reset expiry notification flag so user gets notified next time it expires
-    await reset_expiry_notification(target_uid)
-
-    # Invalidate membership cache so next check re-evaluates premium state
+    # Reset expiry notification flag
+    await reset_expiry_notification(target_uid, bot_token=BOT_TOKEN)
     _membership_cache.pop(target_uid, None)
 
     expiry_local = utc_to_ist(premium_until)
@@ -1790,50 +1763,33 @@ async def admin_approve_command(update: Update, context: ContextTypes.DEFAULT_TY
         f"👤 User ID: `{target_uid}`\n"
         f"⏳ Duration: *{days} Days*\n"
         f"⏰ Expires: *{expiry_local.strftime('%d %b %Y, %I:%M %p')} IST*\n\n"
-        f"Premium access granted across *all bots* immediately.",
+        f"Premium access granted on *this bot* (@{BOT_USERNAME}) immediately.",
         parse_mode='Markdown'
     )
 
-    # Broadcast notification to the user across all registered bots
-    from premium_sync import get_all_bot_tokens
-    all_tokens = await get_all_bot_tokens()
-    
-    if not all_tokens and BOT_TOKEN:
-        all_tokens = [BOT_TOKEN]
-
+    # Notify the user ONLY via THIS bot
     user_text = (
         f"🎉 **Premium Access Granted by Admin!**\n\n"
-        f"You have been granted **{days} days** of unlimited premium access!\n\n"
+        f"You have been granted **{days} days** of unlimited premium access on @{BOT_USERNAME}!\n\n"
         f"⏰ Expires: *{expiry_local.strftime('%d %b %Y, %I:%M %p')} IST*\n\n"
         f"Enjoy unlimited videos and downloads! 🍿"
     )
-    
-    # Create inline keyboard with Get Video button
     keyboard = [[InlineKeyboardButton("🎬 Get Video", callback_data='next_video')]]
-    reply_markup_dict = {
-        "inline_keyboard": [[{"text": btn.text, "callback_data": btn.callback_data} for btn in row] for row in keyboard]
-    }
+    try:
+        await context.bot.send_message(
+            chat_id=target_uid,
+            text=user_text,
+            parse_mode='Markdown',
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+    except Exception as e:
+        logger.error(f"Failed to send approve notification to {target_uid}: {e}")
 
-    async with aiohttp.ClientSession() as session:
-        for tk in all_tokens:
-            try:
-                await session.post(
-                    f"https://api.telegram.org/bot{tk}/sendMessage",
-                    json={
-                        "chat_id": target_uid,
-                        "text": user_text,
-                        "parse_mode": "Markdown",
-                        "reply_markup": reply_markup_dict
-                    }
-                )
-            except Exception as e:
-                logger.error(f"Failed to send approve notification to {target_uid} via token {tk[:10]}...: {e}")
-
-    print(f"✅ [APPROVE] Admin granted premium for uid={target_uid} for {days} days")
+    print(f"✅ [APPROVE] Admin granted premium for uid={target_uid} for {days} days on @{BOT_USERNAME}")
 
 
 async def admin_approve_sec_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin /approvesec <user_id> <seconds> — grant a user premium across ALL bots for specific seconds (testing)."""
+    """Admin /approvesec <user_id> <seconds> — grant a user premium on THIS bot for specific seconds (testing)."""
     if not _is_admin(update.effective_user.id):
         await update.message.reply_text("⛔ You are not authorized to use this command.")
         return
@@ -1842,7 +1798,7 @@ async def admin_approve_sec_command(update: Update, context: ContextTypes.DEFAUL
         await update.message.reply_text(
             "⚠️ *Usage:* `/approvesec <user_id> <seconds>`\n\n"
             "*Example:* `/approvesec 7708376300 5`\n\n"
-            "This will grant premium access to the user across ALL bots for a few seconds.",
+            f"This will grant premium access to the user on @{BOT_USERNAME} for a few seconds.",
             parse_mode='Markdown'
         )
         return
@@ -1858,20 +1814,19 @@ async def admin_approve_sec_command(update: Update, context: ContextTypes.DEFAUL
         await update.message.reply_text("❌ Seconds must be greater than 0.")
         return
 
-    # Grant premium in shared DB
+    # Grant premium in bot-scoped DB
     from premium_sync import grant_premium_until_synced
     premium_until = _now_utc() + timedelta(seconds=seconds)
-    await grant_premium_until_synced(target_uid, premium_until)
+    await grant_premium_until_synced(target_uid, premium_until, bot_token=BOT_TOKEN)
 
-    # Update local state if the user exists here
-    if target_uid in user_states:
-        user_states[target_uid]['premium_until'] = premium_until
-        save_user_states(user_states, _hint_uid=target_uid)
+    # Update local state
+    if target_uid not in user_states:
+        init_user_state(target_uid)
+    user_states[target_uid]['premium_until'] = premium_until
+    save_user_states(user_states, _hint_uid=target_uid)
 
-    # Reset expiry notification flag so user gets notified next time it expires
-    await reset_expiry_notification(target_uid)
-
-    # Invalidate membership cache
+    # Reset expiry notification flag
+    await reset_expiry_notification(target_uid, bot_token=BOT_TOKEN)
     _membership_cache.pop(target_uid, None)
 
     expiry_local = utc_to_ist(premium_until)
@@ -1881,43 +1836,28 @@ async def admin_approve_sec_command(update: Update, context: ContextTypes.DEFAUL
         f"👤 User ID: `{target_uid}`\n"
         f"⏳ Duration: *{seconds} Seconds*\n"
         f"⏰ Expires: *{expiry_local.strftime('%I:%M:%S %p IST')}*\n\n"
-        f"Premium access granted across *all bots* temporarily.",
+        f"Premium access granted on *this bot* (@{BOT_USERNAME}) temporarily.",
         parse_mode='Markdown'
     )
 
-    # Notify user
-    from premium_sync import get_all_bot_tokens
-    all_tokens = await get_all_bot_tokens()
-    if not all_tokens and BOT_TOKEN:
-        all_tokens = [BOT_TOKEN]
-
+    # Notify user via THIS bot only
     user_text = (
         f"🎉 **Temporary Premium Access Granted!**\n\n"
-        f"You have been granted **{seconds} seconds** of premium access!\n"
+        f"You have been granted **{seconds} seconds** of premium access on @{BOT_USERNAME}!\n"
         f"Enjoy! 🍿"
     )
-    
     keyboard = [[InlineKeyboardButton("🎬 Get Video", callback_data='next_video')]]
-    reply_markup_dict = {
-        "inline_keyboard": [[{"text": btn.text, "callback_data": btn.callback_data} for btn in row] for row in keyboard]
-    }
+    try:
+        await context.bot.send_message(
+            chat_id=target_uid,
+            text=user_text,
+            parse_mode='Markdown',
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+    except Exception as e:
+        logger.error(f"Failed to send temporary approve notification to {target_uid}: {e}")
 
-    async with aiohttp.ClientSession() as session:
-        for tk in all_tokens:
-            try:
-                await session.post(
-                    f"https://api.telegram.org/bot{tk}/sendMessage",
-                    json={
-                        "chat_id": target_uid,
-                        "text": user_text,
-                        "parse_mode": "Markdown",
-                        "reply_markup": reply_markup_dict
-                    }
-                )
-            except Exception:
-                pass
-
-    print(f"✅ [APPROVESEC] Admin granted {seconds}s premium to uid={target_uid}")
+    print(f"✅ [APPROVESEC] Admin granted {seconds}s premium to uid={target_uid} on @{BOT_USERNAME}")
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
