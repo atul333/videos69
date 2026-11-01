@@ -366,15 +366,18 @@ async def create_qr_code_for_plan(
         curr_port = str(_get_webhook_port())
         curr_admin_id = str(os.getenv("ADMIN_USER_ID", "0"))
 
+        qr_name = f"VideosBot [{curr_port}] — {plan_name}"
+        qr_desc = f"{description} [{curr_port}]"
+
         async with session.post(
             RZP_QR_URL,   # https://api.razorpay.com/v1/payments/qr-codes
             json={
                 "type":           "upi_qr",
-                "name":           plan_name,
+                "name":           qr_name,
                 "usage":          "single_use",
                 "fixed_amount":   True,             # bool True (Razorpay accepts both True/1)
                 "payment_amount": amount_paise,
-                "description":    description,
+                "description":    qr_desc,
                 "close_by":       close_by,          # Required for single_use
                 "notes": {
                     "user_id":      str(user_id),
@@ -386,6 +389,7 @@ async def create_qr_code_for_plan(
                     "bot_id":       curr_token.split(":")[0] if ":" in curr_token else "",
                     "bot_username": curr_username,
                     "webhook_port": curr_port,
+                    "bot_name":     "Videos69",
                     "admin_id":     curr_admin_id,
                 },
             },
@@ -493,7 +497,8 @@ async def _is_event_for_this_bot(
     payment_id: str = None,
     session: aiohttp.ClientSession = None,
     description: str = "",
-    event_name: str = ""
+    event_name: str = "",
+    entity_name: str = ""
 ) -> bool:
     """
     Determine if an incoming webhook event belongs to THIS bot instance.
@@ -501,10 +506,11 @@ async def _is_event_for_this_bot(
     every webhook event to all webhook endpoints configured in the dashboard.
 
     This function strictly validates ownership:
+    0. Checks explicit port / bot tags embedded in QR entity name or description (e.g. 'VideosBot [8080]' vs '[5000]').
     1. Checks explicit bot identification in payload notes (bot_token, bot_id, bot_username, webhook_port).
        - If ANY identifier belongs to ANOTHER bot -> Returns False immediately.
        - If ANY identifier belongs to THIS bot -> Returns True immediately.
-    2. Checks payment description: All Videos69 bot plans start with 'Videos Bot — '.
+    2. Checks payment description: All Videos69 bot plans start with 'Videos Bot'.
        - If description belongs to a different product (e.g. 'Private Channel Access') -> Returns False immediately.
     3. Checks if pl_id or payment_id exists in THIS bot's payment database under THIS bot's token.
        - If found -> Returns True.
@@ -516,6 +522,15 @@ async def _is_event_for_this_bot(
     my_bot_id = my_token.split(":")[0] if ":" in my_token else ""
     my_username = _get_current_bot_username().strip().lower().lstrip('@')
     my_port = str(_get_webhook_port()).strip()
+
+    # 0. Check explicit port tag in entity name or description
+    combined_tag = f"{entity_name} {description}".lower()
+    if "5000" in combined_tag or "channel access" in combined_tag:
+        logger.debug(f"[RZP] Webhook ignored: tagged for port 5000 ('{entity_name}' '{description}')")
+        return False
+    if "8080" in combined_tag and my_port == "8080":
+        logger.info(f"[RZP] Webhook matched: explicitly tagged for port 8080 ('{entity_name}')")
+        return True
 
     clean_notes = {str(k).strip().lower(): str(v).strip() for k, v in (notes or {}).items()}
 
@@ -643,6 +658,7 @@ async def _webhook_handler(request: web.Request) -> web.Response:
     qr_entity  = event.get("payload", {}).get("qr_code", {}).get("entity", {})
 
     description = pay_entity.get("description") or qr_entity.get("description") or pl_entity.get("description") or ""
+    entity_name = qr_entity.get("name") or pl_entity.get("name") or pay_entity.get("name") or ""
 
     # Merge notes (qr_entity takes precedence, then pl_entity, then pay_entity)
     notes = {}
@@ -669,7 +685,7 @@ async def _webhook_handler(request: web.Request) -> web.Response:
 
     if ev in ("payment_link.paid", "payment.authorized", "payment.captured", "qr_code.credited"):
         async with aiohttp.ClientSession() as session:
-            is_for_me = await _is_event_for_this_bot(notes, pl_id, payment_id, session, description, ev)
+            is_for_me = await _is_event_for_this_bot(notes, pl_id, payment_id, session, description, ev, entity_name)
 
         if not is_for_me:
             # Silently drop requests meant for other bots without printing to console
