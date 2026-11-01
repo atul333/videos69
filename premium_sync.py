@@ -44,7 +44,17 @@ from typing import Optional, Dict, Tuple, Any
 
 # ── Config ────────────────────────────────────────────────────────────────────
 # ALL bots on the same server must use this exact path.
-SHARED_DB_PATH = os.getenv("SHARED_PREMIUM_DB", "/home/ubuntu/premium_shared.db")
+def _get_shared_db_path() -> str:
+    path = os.getenv("SHARED_PREMIUM_DB", "")
+    if path:
+        parent = os.path.dirname(path)
+        if not parent or os.path.exists(parent):
+            return path
+    if os.path.exists("/home/ubuntu"):
+        return "/home/ubuntu/premium_shared.db"
+    return os.path.join(os.getcwd(), "premium_shared.db")
+
+SHARED_DB_PATH = _get_shared_db_path()
 
 # IST offset (UTC+5:30) — used for midnight reset of download counts
 _IST = timedelta(hours=5, minutes=30)

@@ -3053,6 +3053,8 @@ async def check_expired_premiums_job(context: ContextTypes.DEFAULT_TYPE):
     # Each bot sends its own message to the user (1 per bot, same as /approvesec)
     for uid in expired_users:
         try:
+            if not await claim_expiry_notification(uid, bot_token=BOT_TOKEN):
+                continue
             # Build renewal keyboard — paid plan buttons only (no ad links, no hidden plans)
             keyboard = []
             if RZP_PLANS:

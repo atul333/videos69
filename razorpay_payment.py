@@ -206,36 +206,52 @@ async def store_limit_message_id(pl_id: str, limit_msg_id: int):
     except Exception as e:
         print(f"⚠️ [RZP] store_limit_msg_id: {e}")
 
-async def _get_record(pl_id: str, payment_id: str = None, bot_token: str = None) -> Optional[dict]:
-    """Get payment record strictly filtered by this bot's token to guarantee isolation."""
+async def _get_record(pl_id: str = None, payment_id: str = None, bot_token: str = None) -> Optional[dict]:
+    """Get payment record strictly filtered by this bot's token to guarantee isolation.
+    CRITICAL: Never matches on empty strings ('') to prevent cross-bot false positives."""
+    clean_pl = str(pl_id).strip() if pl_id and str(pl_id).strip() not in ("", "None", "null") else None
+    clean_pay = str(payment_id).strip() if payment_id and str(payment_id).strip() not in ("", "None", "null") else None
+
+    # If neither identifier is provided, abort lookup immediately
+    if not clean_pl and not clean_pay:
+        return None
+
     db_path = _get_payments_db_path()
     norm_tk = _norm_token(bot_token or _get_current_bot_token())
     try:
         db = await aiosqlite.connect(db_path)
         db.row_factory = aiosqlite.Row
-        if norm_tk:
-            query = (
-                "SELECT user_id,chat_id,qr_message_id,limit_message_id,plan_key,plan_name,"
-                "payment_link_id,amount_paise,premium_hours,status,bot_token,admin_id "
-                "FROM rzp_payments WHERE (payment_link_id=? OR payment_id=?) "
-                "AND (bot_token=? OR bot_token=?) ORDER BY id DESC LIMIT 1"
-            )
-            params = (pl_id or "", payment_id or "", norm_tk, f"bot{norm_tk}")
-        else:
-            query = (
-                "SELECT user_id,chat_id,qr_message_id,limit_message_id,plan_key,plan_name,"
-                "payment_link_id,amount_paise,premium_hours,status,bot_token,admin_id "
-                "FROM rzp_payments WHERE payment_link_id=? OR payment_id=? "
-                "ORDER BY id DESC LIMIT 1"
-            )
-            params = (pl_id or "", payment_id or "")
 
-        async with db.execute(query, params) as cur:
+        conditions = []
+        params = []
+
+        if clean_pl and clean_pay:
+            conditions.append("(payment_link_id=? OR payment_id=?)")
+            params.extend([clean_pl, clean_pay])
+        elif clean_pl:
+            conditions.append("payment_link_id=?")
+            params.append(clean_pl)
+        elif clean_pay:
+            conditions.append("payment_id=?")
+            params.append(clean_pay)
+
+        if norm_tk:
+            conditions.append("(bot_token=? OR bot_token=?)")
+            params.extend([norm_tk, f"bot{norm_tk}"])
+
+        where_sql = " AND ".join(conditions)
+        query = (
+            f"SELECT user_id,chat_id,qr_message_id,limit_message_id,plan_key,plan_name,"
+            f"payment_link_id,amount_paise,premium_hours,status,bot_token,admin_id "
+            f"FROM rzp_payments WHERE {where_sql} ORDER BY id DESC LIMIT 1"
+        )
+
+        async with db.execute(query, tuple(params)) as cur:
             row = await cur.fetchone()
         await db.close()
         return dict(row) if row else None
     except Exception as e:
-        print(f"⚠️ [RZP] get_record: {e}")
+        logger.error(f"[RZP] get_record error: {e}")
         return None
 
 import asyncio
@@ -282,26 +298,44 @@ async def _poll_qr_payment(qr_id: str, user_id_s: str, plan_key: str, plan_name:
             pass
 
 async def _record_paid(pl_id: str, payment_id: str, bot_token: str = None):
+    clean_pl = str(pl_id).strip() if pl_id and str(pl_id).strip() not in ("", "None", "null") else None
+    clean_pay = str(payment_id).strip() if payment_id and str(payment_id).strip() not in ("", "None", "null") else None
+    if not clean_pl and not clean_pay:
+        return
+
     db_path = _get_payments_db_path()
     norm_tk = _norm_token(bot_token or _get_current_bot_token())
     try:
         db = await aiosqlite.connect(db_path)
         await db.execute("PRAGMA journal_mode=WAL")
-        if norm_tk:
-            await db.execute(
-                "UPDATE rzp_payments SET status='paid',payment_id=?,paid_at=datetime('now') "
-                "WHERE payment_link_id=? AND (bot_token=? OR bot_token=?)",
-                (payment_id, pl_id, norm_tk, f"bot{norm_tk}")
-            )
-        else:
-            await db.execute(
-                "UPDATE rzp_payments SET status='paid',payment_id=?,paid_at=datetime('now') "
-                "WHERE payment_link_id=?", (payment_id, pl_id)
-            )
+        if clean_pl:
+            if norm_tk:
+                await db.execute(
+                    "UPDATE rzp_payments SET status='paid',payment_id=?,paid_at=datetime('now') "
+                    "WHERE payment_link_id=? AND (bot_token=? OR bot_token=?)",
+                    (clean_pay or "", clean_pl, norm_tk, f"bot{norm_tk}")
+                )
+            else:
+                await db.execute(
+                    "UPDATE rzp_payments SET status='paid',payment_id=?,paid_at=datetime('now') "
+                    "WHERE payment_link_id=?", (clean_pay or "", clean_pl)
+                )
+        elif clean_pay:
+            if norm_tk:
+                await db.execute(
+                    "UPDATE rzp_payments SET status='paid',paid_at=datetime('now') "
+                    "WHERE payment_id=? AND (bot_token=? OR bot_token=?)",
+                    (clean_pay, norm_tk, f"bot{norm_tk}")
+                )
+            else:
+                await db.execute(
+                    "UPDATE rzp_payments SET status='paid',paid_at=datetime('now') "
+                    "WHERE payment_id=?", (clean_pay,)
+                )
         await db.commit()
         await db.close()
     except Exception as e:
-        print(f"⚠️ [RZP] record_paid: {e}")
+        logger.error(f"[RZP] record_paid error: {e}")
 
 # ── Create payment link ───────────────────────────────────────────────────────
 async def create_qr_code_for_plan(
@@ -454,7 +488,12 @@ _bot_username: str = "bot"
 
 # ── Routing Filter (Strict Bot Isolation) ────────────────────────────────────
 async def _is_event_for_this_bot(
-    notes: dict, pl_id: str, payment_id: str = None, session: aiohttp.ClientSession = None
+    notes: dict,
+    pl_id: str,
+    payment_id: str = None,
+    session: aiohttp.ClientSession = None,
+    description: str = "",
+    event_name: str = ""
 ) -> bool:
     """
     Determine if an incoming webhook event belongs to THIS bot instance.
@@ -465,12 +504,13 @@ async def _is_event_for_this_bot(
     1. Checks explicit bot identification in payload notes (bot_token, bot_id, bot_username, webhook_port).
        - If ANY identifier belongs to ANOTHER bot -> Returns False immediately.
        - If ANY identifier belongs to THIS bot -> Returns True immediately.
-    2. Checks if pl_id or payment_id exists in THIS bot's payment database under THIS bot's token.
+    2. Checks payment description: All Videos69 bot plans start with 'Videos Bot — '.
+       - If description belongs to a different product (e.g. 'Private Channel Access') -> Returns False immediately.
+    3. Checks if pl_id or payment_id exists in THIS bot's payment database under THIS bot's token.
        - If found -> Returns True.
-    3. If notes were empty in the webhook payload, queries Razorpay API directly for payment_id
+    4. If notes were empty in the webhook payload, queries Razorpay API directly for payment_id
        to check if its notes or qr_code_id belong to this bot.
-    4. DEFAULT: False (deny by default). If payment cannot be affirmatively proven to belong
-       to this bot, it is rejected and ignored.
+    5. DEFAULT: False (deny by default).
     """
     my_token = _norm_token(_get_current_bot_token())
     my_bot_id = my_token.split(":")[0] if ":" in my_token else ""
@@ -484,55 +524,68 @@ async def _is_event_for_this_bot(
     target_username = str(clean_notes.get("bot_username") or clean_notes.get("username") or "").strip().lower().lstrip('@')
     target_port = str(clean_notes.get("webhook_port") or clean_notes.get("port") or "").strip()
 
-    # 1. Check explicit bot token in notes
+    # 1. Check explicit bot identifiers in payload notes
     if target_token and my_token:
         if target_token != my_token:
             logger.info(f"[RZP] Webhook ignored: bot_token mismatch (target={target_token[:10]}... vs current={my_token[:10]}...)")
             return False
         return True
 
-    # 2. Check explicit bot ID in notes
     if target_bot_id and my_bot_id:
         if target_bot_id != my_bot_id:
             logger.info(f"[RZP] Webhook ignored: bot_id mismatch (target={target_bot_id} vs current={my_bot_id})")
             return False
         return True
 
-    # 3. Check explicit bot username in notes
     if target_username and my_username:
         if target_username != my_username:
             logger.info(f"[RZP] Webhook ignored: bot_username mismatch (target=@{target_username} vs current=@{my_username})")
             return False
         return True
 
-    # 4. Check explicit webhook port in notes
     if target_port and my_port:
         if target_port != my_port:
             logger.info(f"[RZP] Webhook ignored: webhook_port mismatch (target={target_port} vs current={my_port})")
             return False
         return True
 
-    # 5. Check database record created by this bot
-    if pl_id or payment_id:
-        record = await _get_record(pl_id, payment_id, bot_token=my_token)
+    # 2. Check payment description (e.g. 'Videos Bot — 1 Day Unlimited')
+    # If the payment was created by another bot with a different description, reject immediately!
+    desc_clean = (description or "").strip().lower()
+    if desc_clean:
+        if not desc_clean.startswith("videos bot"):
+            logger.info(f"[RZP] Webhook ignored: description '{description}' does not belong to Videos Bot")
+            return False
+
+    # 3. Check database record created by this bot
+    clean_pl = str(pl_id).strip() if pl_id and str(pl_id).strip() not in ("", "None", "null") else None
+    clean_pay = str(payment_id).strip() if payment_id and str(payment_id).strip() not in ("", "None", "null") else None
+
+    if clean_pl or clean_pay:
+        record = await _get_record(clean_pl, clean_pay, bot_token=my_token)
         if record:
             db_token = _norm_token(record.get("bot_token"))
             if db_token and my_token and db_token != my_token:
                 logger.info(f"[RZP] Webhook ignored: DB record bot_token mismatch")
                 return False
-            logger.info(f"[RZP] Webhook matched: DB record found created by this bot (pl_id={pl_id})")
+            logger.info(f"[RZP] Webhook matched: DB record found created by this bot (pl_id={clean_pl})")
             return True
 
-    # 6. If notes were empty in payload (common in UPI QR payments), query Razorpay API for payment details
+    # 4. If notes were empty in payload (common in UPI QR payments), query Razorpay API for payment details
     key_id = os.getenv("RAZORPAY_KEY_ID", "") or RZP_KEY_ID
     key_secret = os.getenv("RAZORPAY_KEY_SECRET", "") or RZP_KEY_SECRET
-    if payment_id and key_id and key_secret and session:
+    if clean_pay and key_id and key_secret and session:
         try:
             auth_header = "Basic " + base64.b64encode(f"{key_id}:{key_secret}".encode()).decode()
-            url = f"https://api.razorpay.com/v1/payments/{payment_id}"
+            url = f"https://api.razorpay.com/v1/payments/{clean_pay}"
             async with session.get(url, headers={"Authorization": auth_header}, timeout=aiohttp.ClientTimeout(total=5)) as resp:
                 if resp.status == 200:
                     pay_data = await resp.json()
+                    f_desc = (pay_data.get("description") or "").strip().lower()
+                    if f_desc and not f_desc.startswith("videos bot"):
+                        logger.info(f"[RZP] Webhook ignored via API check: description '{f_desc}' is not Videos Bot")
+                        return False
+
                     f_notes = {str(k).strip().lower(): str(v).strip() for k, v in (pay_data.get("notes") or {}).items()}
                     f_qr_id = pay_data.get("qr_code_id") or ""
 
@@ -558,9 +611,9 @@ async def _is_event_for_this_bot(
         except Exception as e:
             logger.warning(f"[RZP] API payment verification check failed: {e}")
 
-    # 7. DENY BY DEFAULT: Not affirmatively verified as belonging to this bot
+    # 5. DENY BY DEFAULT
     logger.info(
-        f"[RZP] Webhook ignored (deny by default): payment pl_id={pl_id} pay_id={payment_id} "
+        f"[RZP] Webhook ignored (deny by default): payment pl_id={clean_pl} pay_id={clean_pay} "
         f"does NOT belong to this bot (@{my_username})"
     )
     return False
@@ -583,12 +636,13 @@ async def _webhook_handler(request: web.Request) -> web.Response:
         return web.Response(status=400, text="Invalid JSON")
 
     ev = event.get("event", "")
-    print(f"📩 [RZP] Webhook: {ev}")
 
     # Extract all possible entities from the payload
     pl_entity  = event.get("payload", {}).get("payment_link", {}).get("entity", {})
     pay_entity = event.get("payload", {}).get("payment", {}).get("entity", {})
     qr_entity  = event.get("payload", {}).get("qr_code", {}).get("entity", {})
+
+    description = pay_entity.get("description") or qr_entity.get("description") or pl_entity.get("description") or ""
 
     # Merge notes (qr_entity takes precedence, then pl_entity, then pay_entity)
     notes = {}
@@ -615,11 +669,14 @@ async def _webhook_handler(request: web.Request) -> web.Response:
 
     if ev in ("payment_link.paid", "payment.authorized", "payment.captured", "qr_code.credited"):
         async with aiohttp.ClientSession() as session:
-            is_for_me = await _is_event_for_this_bot(notes, pl_id, payment_id, session)
+            is_for_me = await _is_event_for_this_bot(notes, pl_id, payment_id, session, description, ev)
 
         if not is_for_me:
-            logger.info(f"[RZP] Webhook {ev} ignored: payment does not belong to this bot (@{_get_current_bot_username()})")
+            # Silently drop requests meant for other bots without printing to console
             return web.Response(status=200, text="ignored: event for another bot")
+
+        # Verified: this webhook belongs to THIS bot!
+        print(f"📩 [RZP] Webhook received for THIS bot (@{_get_current_bot_username()}): {ev}")
 
         user_id_s = str(notes.get("user_id") or "")
         plan_key = notes.get("plan_key")
@@ -652,7 +709,6 @@ async def _webhook_handler(request: web.Request) -> web.Response:
 
     return web.Response(status=200, text="ok")
 
-
 def _ts_to_str(ts) -> str:
     if ts:
         try:
@@ -684,18 +740,8 @@ async def _handle_success(pl_id, payment_id, user_id_s, event_name,
 
     # DB dedup — catches duplicates across bot restarts
     my_token_for_lookup = _norm_token(_get_current_bot_token())
-    record = await _get_record(pl_id, payment_id) if (pl_id or payment_id) else None
-    # Fallback for QR payments where payment.authorized has no pl_id:
-    # look up by user_id SCOPED to this bot's token to avoid picking up the other bot's records
-    if record is None and user_id_s:
-        try:
-            record = await _get_record_by_user(int(user_id_s), my_token_for_lookup)
-            if record:
-                # Update pl_id so _record_paid marks the correct row
-                pl_id = record.get("payment_link_id") or pl_id
-                logger.info(f"[RZP] Record found by user_id fallback: pl_id={pl_id}")
-        except Exception:
-            pass
+    record = await _get_record(pl_id, payment_id, bot_token=my_token_for_lookup) if (pl_id or payment_id) else None
+
     if record and record.get("status") == "paid":
         logger.info(f"[RZP] DB dedup skip pl_id={pl_id}")
         return
@@ -724,6 +770,9 @@ async def _handle_success(pl_id, payment_id, user_id_s, event_name,
     dur_str  = "Lifetime" if is_life else f"{days} day{'s' if days != 1 else ''}"
 
     actual_token = target_bot_token or (_tg_app.bot.token if _tg_app else None) or _get_current_bot_token()
+    if _norm_token(actual_token) != my_token_for_lookup:
+        logger.warning(f"[RZP] Skipping handle_success: actual_token does not match this bot")
+        return
 
     # Grant premium scoped strictly to THIS bot
     try:
@@ -890,16 +939,27 @@ async def stop_webhook_server():
 
 async def get_recent_payments(limit: int = 10) -> list[dict]:
     results = []
+    db_path = _get_payments_db_path()
+    norm_tk = _norm_token(_get_current_bot_token())
     try:
-        db = await aiosqlite.connect(SHARED_DB_PATH)
+        db = await aiosqlite.connect(db_path)
         db.row_factory = aiosqlite.Row
-        async with db.execute(
-            "SELECT user_id,plan_name,payment_id,amount_paise,status,premium_hours,paid_at "
-            "FROM rzp_payments ORDER BY id DESC LIMIT ?", (limit,)
-        ) as cur:
+        if norm_tk:
+            query = (
+                "SELECT user_id,plan_name,payment_id,amount_paise,status,premium_hours,paid_at "
+                "FROM rzp_payments WHERE (bot_token=? OR bot_token=?) ORDER BY id DESC LIMIT ?"
+            )
+            params = (norm_tk, f"bot{norm_tk}", limit)
+        else:
+            query = (
+                "SELECT user_id,plan_name,payment_id,amount_paise,status,premium_hours,paid_at "
+                "FROM rzp_payments ORDER BY id DESC LIMIT ?"
+            )
+            params = (limit,)
+        async with db.execute(query, params) as cur:
             async for row in cur:
                 results.append(dict(row))
         await db.close()
     except Exception as e:
-        print(f"⚠️ [RZP] get_recent_payments: {e}")
+        logger.error(f"[RZP] get_recent_payments error: {e}")
     return results
