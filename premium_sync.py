@@ -238,19 +238,45 @@ async def init_premium_sync():
 # ══════════════════════════════════════════════════════════════════════════════
 
 async def _fetch_premium_until(user_id: int, bot_token: Optional[str] = None) -> Optional[datetime]:
-    """Read premium_until from bot_premium in DB strictly for THIS bot."""
-    norm_tk = _norm_token(bot_token)
-    if not norm_tk:
-        return None
+    """Read premium_until from shared DB (both shared_premium and bot_premium).
+    If ANY bot granted premium, it is fetched and shared across ALL bots."""
     try:
         db = await _open_db()
+        # 1. Check shared_premium table (central cross-bot subscription)
+        shared_dt = None
         async with db.execute(
-            "SELECT premium_until FROM bot_premium WHERE user_id = ? AND (bot_token = ? OR bot_token = ?)",
-            (user_id, norm_tk, f"bot{norm_tk}")
+            "SELECT premium_until FROM shared_premium WHERE user_id = ?", (user_id,)
         ) as cur:
             row = await cur.fetchone()
+            if row and row[0]:
+                shared_dt = _des(row[0])
+
+        # 2. Check bot_premium table
+        bot_dt = None
+        norm_tk = _norm_token(bot_token)
+        if norm_tk:
+            async with db.execute(
+                "SELECT premium_until FROM bot_premium WHERE user_id = ? AND (bot_token = ? OR bot_token = ?)",
+                (user_id, norm_tk, f"bot{norm_tk}")
+            ) as cur:
+                b_row = await cur.fetchone()
+                if b_row and b_row[0]:
+                    bot_dt = _des(b_row[0])
+        else:
+            async with db.execute(
+                "SELECT premium_until FROM bot_premium WHERE user_id = ? ORDER BY premium_until DESC LIMIT 1",
+                (user_id,)
+            ) as cur:
+                b_row = await cur.fetchone()
+                if b_row and b_row[0]:
+                    bot_dt = _des(b_row[0])
+
         await db.close()
-        return _des(row[0]) if row else None
+
+        # Return latest active expiry
+        if shared_dt and bot_dt:
+            return max(shared_dt, bot_dt)
+        return shared_dt or bot_dt
     except Exception as e:
         print(f"⚠️ [SharedSync] premium read error uid={user_id}: {e}")
         return None
@@ -258,8 +284,8 @@ async def _fetch_premium_until(user_id: int, bot_token: Optional[str] = None) ->
 
 async def is_premium_synced(user_id: int, bot_token: Optional[str] = None) -> bool:
     """
-    True if user has active premium on THIS bot.
-    Strictly isolated per bot_token — does NOT grant premium if user bought on another bot.
+    True if user has active premium subscription in shared DB.
+    Fetched across ALL bots sharing premium_shared.db.
     """
     if not _db_ready:
         await init_premium_sync()
@@ -267,14 +293,11 @@ async def is_premium_synced(user_id: int, bot_token: Optional[str] = None) -> bo
         return False
 
     norm_tk = _norm_token(bot_token)
-    if not norm_tk:
-        return False
-
     import time as _t
     now_mono = _t.monotonic()
-    cache_key = (user_id, norm_tk)
+    cache_key = (user_id, norm_tk) if norm_tk else user_id
 
-    cached = _prem_cache.get(cache_key)
+    cached = _prem_cache.get(cache_key) or _prem_cache.get(user_id)
     if cached:
         puntil, at = cached
         if now_mono - at < PREMIUM_CACHE_TTL:
@@ -282,6 +305,7 @@ async def is_premium_synced(user_id: int, bot_token: Optional[str] = None) -> bo
 
     puntil = await _fetch_premium_until(user_id, norm_tk)
     _prem_cache[cache_key] = (puntil, now_mono)
+    _prem_cache[user_id] = (puntil, now_mono)
     return bool(puntil) and _now_utc() < puntil
 
 
@@ -295,33 +319,50 @@ async def grant_premium_synced(user_id: int, hours: int = 12, bot_token: Optiona
 
 async def grant_premium_until_synced(user_id: int, premium_until: datetime, bot_token: Optional[str] = None) -> datetime:
     """
-    Write an EXACT premium_until datetime for THIS bot to the DB.
-    Guarantees isolation: this premium will ONLY be recognized on this bot.
+    Write an EXACT premium_until datetime to shared DB.
+    Updates shared_premium table so ALL bots recognize this subscription,
+    and updates bot_premium table.
     """
+    if not _db_ready:
+        await init_premium_sync()
+
     norm_tk = _norm_token(bot_token)
-    cache_key = (user_id, norm_tk)
-    if not _db_ready or not norm_tk:
-        import time as _t
-        _prem_cache[cache_key] = (premium_until, _t.monotonic())
+    import time as _t
+    now_m = _t.monotonic()
+    _prem_cache[user_id] = (premium_until, now_m)
+    if norm_tk:
+        _prem_cache[(user_id, norm_tk)] = (premium_until, now_m)
+
+    if not _db_ready:
         return premium_until
 
     async with _write_lock:
         try:
             db = await _open_db()
+            # 1. Update shared_premium so ALL bots fetch and see premium
             await db.execute("""
-                INSERT INTO bot_premium (user_id, bot_token, premium_until, notified_expired, updated_at)
-                VALUES (?, ?, ?, 0, datetime('now'))
-                ON CONFLICT(user_id, bot_token) DO UPDATE SET
+                INSERT INTO shared_premium (user_id, premium_until, notified_expired, updated_at)
+                VALUES (?, ?, 0, datetime('now'))
+                ON CONFLICT(user_id) DO UPDATE SET
                     premium_until = excluded.premium_until,
                     notified_expired = 0,
                     updated_at    = excluded.updated_at
-            """, (user_id, norm_tk, _ser(premium_until)))
+            """, (user_id, _ser(premium_until)))
+
+            # 2. Update bot_premium
+            if norm_tk:
+                await db.execute("""
+                    INSERT INTO bot_premium (user_id, bot_token, premium_until, notified_expired, updated_at)
+                    VALUES (?, ?, ?, 0, datetime('now'))
+                    ON CONFLICT(user_id, bot_token) DO UPDATE SET
+                        premium_until = excluded.premium_until,
+                        notified_expired = 0,
+                        updated_at    = excluded.updated_at
+                """, (user_id, norm_tk, _ser(premium_until)))
+
             await db.commit()
             await db.close()
-
-            import time as _t
-            _prem_cache[cache_key] = (premium_until, _t.monotonic())
-            print(f"✅ [SharedSync] Premium granted uid={user_id} bot={norm_tk[:10]}... until {premium_until.isoformat()}")
+            print(f"✅ [SharedSync] Premium granted uid={user_id} across all bots until {premium_until.isoformat()}")
         except Exception as e:
             print(f"⚠️ [SharedSync] premium write error uid={user_id}: {e}")
 
@@ -330,21 +371,20 @@ async def grant_premium_until_synced(user_id: int, premium_until: datetime, bot_
 
 async def get_premium_until_synced(user_id: int, bot_token: Optional[str] = None) -> Optional[datetime]:
     """
-    Return active premium_until datetime from DB for THIS bot (cached).
-    Returns None if no premium on this bot or it has expired.
+    Return active premium_until datetime from shared DB (cached).
+    Returns None if no premium across any bot or it has expired.
     """
+    if not _db_ready:
+        await init_premium_sync()
     if not _db_ready:
         return None
 
     norm_tk = _norm_token(bot_token)
-    if not norm_tk:
-        return None
-
-    cache_key = (user_id, norm_tk)
     import time as _t
     now_mono = _t.monotonic()
+    cache_key = (user_id, norm_tk) if norm_tk else user_id
 
-    cached = _prem_cache.get(cache_key)
+    cached = _prem_cache.get(cache_key) or _prem_cache.get(user_id)
     if cached:
         puntil, at = cached
         if now_mono - at < PREMIUM_CACHE_TTL:
@@ -352,29 +392,39 @@ async def get_premium_until_synced(user_id: int, bot_token: Optional[str] = None
 
     puntil = await _fetch_premium_until(user_id, norm_tk)
     _prem_cache[cache_key] = (puntil, now_mono)
+    _prem_cache[user_id] = (puntil, now_mono)
     return puntil if (puntil and _now_utc() < puntil) else None
 
 
 async def revoke_premium_synced(user_id: int, bot_token: Optional[str] = None):
-    """Set premium_until = NULL in the DB for THIS bot."""
+    """Set premium_until = NULL in shared DB across all bots."""
     if not _db_ready:
-        return
+        await init_premium_sync()
     norm_tk = _norm_token(bot_token)
-    if not norm_tk:
-        return
+    _prem_cache.pop(user_id, None)
+    if norm_tk:
+        _prem_cache.pop((user_id, norm_tk), None)
     async with _write_lock:
         try:
             db = await _open_db()
             await db.execute(
-                "UPDATE bot_premium SET premium_until=NULL, notified_expired=0, updated_at=datetime('now') "
-                "WHERE user_id=? AND (bot_token=? OR bot_token=?)",
-                (user_id, norm_tk, f"bot{norm_tk}")
+                "UPDATE shared_premium SET premium_until=NULL, notified_expired=0, updated_at=datetime('now') "
+                "WHERE user_id=?", (user_id,)
             )
+            if norm_tk:
+                await db.execute(
+                    "UPDATE bot_premium SET premium_until=NULL, notified_expired=0, updated_at=datetime('now') "
+                    "WHERE user_id=? AND (bot_token=? OR bot_token=?)",
+                    (user_id, norm_tk, f"bot{norm_tk}")
+                )
+            else:
+                await db.execute(
+                    "UPDATE bot_premium SET premium_until=NULL, notified_expired=0, updated_at=datetime('now') "
+                    "WHERE user_id=?", (user_id,)
+                )
             await db.commit()
             await db.close()
-            import time as _t
-            _prem_cache[(user_id, norm_tk)] = (None, _t.monotonic())
-            print(f"🗑️ [SharedSync] Premium revoked uid={user_id} bot={norm_tk[:10]}...")
+            print(f"🗑️ [SharedSync] Premium revoked uid={user_id}")
         except Exception as e:
             print(f"⚠️ [SharedSync] revoke error uid={user_id}: {e}")
 
@@ -420,21 +470,31 @@ async def register_bot_token(token: str, username: str):
         except Exception as e:
             print(f"⚠️ [SharedSync] register_bot_token error: {e}")
 
+DEFAULT_BOT_TOKENS = [
+    "8677608542:AAGi6E0WrjU_lXoS9AmElQAPutqVRSN3OeM",  # Videos69 bot
+    "8675152026:AAEDDCIvDj0eaZ6TCLRN7FAr01WfNyfqlfQ",  # Direct Channel link bot
+]
+
 async def get_all_bot_tokens() -> list[str]:
-    """Get all registered bot tokens."""
+    """Get all registered bot tokens across all bots."""
+    tokens = set(DEFAULT_BOT_TOKENS)
+    env_tok = os.getenv("BOT_TOKEN", "")
+    if env_tok:
+        tokens.add(env_tok)
     if not _db_ready:
-        return []
-    tokens = []
+        await init_premium_sync()
+    if not _db_ready:
+        return list(tokens)
     try:
         db = await _open_db()
         async with db.execute("SELECT token FROM bot_tokens") as cur:
             async for row in cur:
                 if row[0]:
-                    tokens.append(row[0])
+                    tokens.add(row[0])
         await db.close()
     except Exception as e:
         print(f"⚠️ [SharedSync] get_all_bot_tokens error: {e}")
-    return tokens
+    return list(tokens)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
