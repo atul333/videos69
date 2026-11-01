@@ -262,6 +262,8 @@ async def is_premium_synced(user_id: int, bot_token: Optional[str] = None) -> bo
     Strictly isolated per bot_token — does NOT grant premium if user bought on another bot.
     """
     if not _db_ready:
+        await init_premium_sync()
+    if not _db_ready:
         return False
 
     norm_tk = _norm_token(bot_token)

@@ -817,13 +817,28 @@ async def _handle_success(pl_id, payment_id, user_id_s, event_name,
         return
 
     # Grant premium scoped strictly to THIS bot in premium_shared.db
+    premium_until = None
     try:
         from premium_sync import grant_premium_synced
         premium_until = await grant_premium_synced(user_id, hours=hours, bot_token=actual_token)
         logger.info(f"[RZP] Premium granted uid={user_id} {plan_name} until {premium_until.isoformat()} (bot={_norm_token(actual_token)[:10]}...)")
     except Exception as e:
-        logger.error(f"[RZP] grant_premium_synced: {e}")
-        premium_until = _now_utc() + timedelta(hours=hours)
+        logger.error(f"[RZP] grant_premium_synced failed: {e}")
+        return
+
+    if not premium_until:
+        logger.error(f"[RZP] Failed to calculate premium expiry for uid={user_id}. Aborting without sending message.")
+        return
+
+    # STRICT CHECK: If premium is NOT actively verified in premium_shared.db, DO NOT send message to user!
+    from premium_sync import is_premium_synced
+    is_active = await is_premium_synced(user_id, bot_token=actual_token)
+    if not is_active:
+        logger.error(
+            f"[RZP] Premium verification FAILED for uid={user_id} on bot {actual_token[:10]}... "
+            f"Subscription is NOT active. REFUSING to send confirmation message to user!"
+        )
+        return
 
     # Directly update THIS bot's local user_states memory & DB
     try:
@@ -944,6 +959,11 @@ async def start_webhook_server(tg_application, admin_user_id: int, bot_username:
     _bot_username = bot_username
 
     await _ensure_payments_table()
+    try:
+        from premium_sync import init_premium_sync
+        await init_premium_sync()
+    except Exception as e:
+        logger.warning(f"[RZP] init_premium_sync in start_webhook_server: {e}")
 
     if not RZP_KEY_ID or not RZP_KEY_SECRET:
         print("⚠️ [RZP] API keys not set — webhook NOT started")
