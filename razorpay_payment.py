@@ -527,25 +527,25 @@ async def _is_event_for_this_bot(
     # 1. Check explicit bot identifiers in payload notes
     if target_token and my_token:
         if target_token != my_token:
-            logger.info(f"[RZP] Webhook ignored: bot_token mismatch (target={target_token[:10]}... vs current={my_token[:10]}...)")
+            logger.debug(f"[RZP] Webhook ignored: bot_token mismatch (target={target_token[:10]}... vs current={my_token[:10]}...)")
             return False
         return True
 
     if target_bot_id and my_bot_id:
         if target_bot_id != my_bot_id:
-            logger.info(f"[RZP] Webhook ignored: bot_id mismatch (target={target_bot_id} vs current={my_bot_id})")
+            logger.debug(f"[RZP] Webhook ignored: bot_id mismatch (target={target_bot_id} vs current={my_bot_id})")
             return False
         return True
 
     if target_username and my_username:
         if target_username != my_username:
-            logger.info(f"[RZP] Webhook ignored: bot_username mismatch (target=@{target_username} vs current=@{my_username})")
+            logger.debug(f"[RZP] Webhook ignored: bot_username mismatch (target=@{target_username} vs current=@{my_username})")
             return False
         return True
 
     if target_port and my_port:
         if target_port != my_port:
-            logger.info(f"[RZP] Webhook ignored: webhook_port mismatch (target={target_port} vs current={my_port})")
+            logger.debug(f"[RZP] Webhook ignored: webhook_port mismatch (target={target_port} vs current={my_port})")
             return False
         return True
 
@@ -554,7 +554,7 @@ async def _is_event_for_this_bot(
     desc_clean = (description or "").strip().lower()
     if desc_clean:
         if not desc_clean.startswith("videos bot"):
-            logger.info(f"[RZP] Webhook ignored: description '{description}' does not belong to Videos Bot")
+            logger.debug(f"[RZP] Webhook ignored: description '{description}' does not belong to Videos Bot")
             return False
 
     # 3. Check database record created by this bot
@@ -566,7 +566,7 @@ async def _is_event_for_this_bot(
         if record:
             db_token = _norm_token(record.get("bot_token"))
             if db_token and my_token and db_token != my_token:
-                logger.info(f"[RZP] Webhook ignored: DB record bot_token mismatch")
+                logger.debug(f"[RZP] Webhook ignored: DB record bot_token mismatch")
                 return False
             logger.info(f"[RZP] Webhook matched: DB record found created by this bot (pl_id={clean_pl})")
             return True
@@ -583,7 +583,7 @@ async def _is_event_for_this_bot(
                     pay_data = await resp.json()
                     f_desc = (pay_data.get("description") or "").strip().lower()
                     if f_desc and not f_desc.startswith("videos bot"):
-                        logger.info(f"[RZP] Webhook ignored via API check: description '{f_desc}' is not Videos Bot")
+                        logger.debug(f"[RZP] Webhook ignored via API check: description '{f_desc}' is not Videos Bot")
                         return False
 
                     f_notes = {str(k).strip().lower(): str(v).strip() for k, v in (pay_data.get("notes") or {}).items()}
@@ -612,7 +612,7 @@ async def _is_event_for_this_bot(
             logger.warning(f"[RZP] API payment verification check failed: {e}")
 
     # 5. DENY BY DEFAULT
-    logger.info(
+    logger.debug(
         f"[RZP] Webhook ignored (deny by default): payment pl_id={clean_pl} pay_id={clean_pay} "
         f"does NOT belong to this bot (@{my_username})"
     )
@@ -913,7 +913,7 @@ async def start_webhook_server(tg_application, admin_user_id: int, bot_username:
     app = web.Application()
     app.router.add_post("/razorpay-webhook", _webhook_handler)
     app.router.add_get("/health", lambda r: web.Response(text="ok"))
-    runner = web.AppRunner(app)
+    runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", WEBHOOK_PORT)
     try:
