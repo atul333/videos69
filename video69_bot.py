@@ -69,18 +69,19 @@ from premium_sync import (
     delete_shared_users_batch,
 )
 
-# Import Razorpay payment integration
-from razorpay_payment import (
+# Import SocialAdLinker payment integration
+from socialadlinker_payment import (
     create_payment_link,
-    create_qr_code_for_plan,
-    store_qr_message_id,
+    create_payment_link_for_plan,
+    store_pay_message_id,
     store_limit_message_id,
-    start_webhook_server,
-    stop_webhook_server,
+    init_socialadlinker_payments,
+    verify_and_activate_sal_token,
     get_recent_payments,
-    PLANS as RZP_PLANS,
-    RZP_HOURS,
-    RZP_AMOUNT,
+    _get_payments_db_path,
+    PLANS as SAL_PLANS,
+    SAL_HOURS,
+    SAL_AMOUNT,
 )
 
 # Load environment variables
@@ -1133,14 +1134,14 @@ async def send_random_video(update: Update, context: ContextTypes.DEFAULT_TYPE, 
             # Build the keyboard with all premium plans
             keyboard = []
             
-            # 1. Add all plans from RZP_PLANS catalogue (skip hidden/loyalty plans)
+            # 1. Add all plans from SAL_PLANS catalogue (skip hidden/loyalty plans)
             _HIDDEN = {"lifetime_loyalty", "2m"}
-            if RZP_PLANS:
-                for k, v in RZP_PLANS.items():
+            if SAL_PLANS:
+                for k, v in SAL_PLANS.items():
                     if k in _HIDDEN:
                         continue
                     lbl = v[0]  # First element is the button label
-                    keyboard.append([InlineKeyboardButton(lbl, callback_data=f'rzp_plan_{k}')])
+                    keyboard.append([InlineKeyboardButton(lbl, callback_data=f'sal_plan_{k}')])
             
             # 2. Add Ad links
             aro_url, vp_url = await create_shortened_links(user_id)
@@ -1329,6 +1330,95 @@ async def send_random_video(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         )
 
 
+def _build_sal_payment_markup(short_url: str, sal_token: str, pay_label: str) -> InlineKeyboardMarkup:
+    """Build inline keyboard for SocialAdLinker payment prompt."""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(pay_label, url=short_url)],
+        [InlineKeyboardButton("✅ Already Paid? Verify & Activate", callback_data=f"sal_check_{sal_token}")],
+        [InlineKeyboardButton("💬 Need Help?", url="https://t.me/videos69Admin_Bot")],
+    ])
+
+
+async def _handle_sal_start_token(
+    update: Update,
+    token: str,
+    user_id: int,
+    first_name: str,
+) -> None:
+    """Verify a SocialAdLinker redirect deep-link token and activate premium."""
+    session = await _get_http_session()
+    res = await verify_and_activate_sal_token(
+        token=token,
+        user_id=user_id,
+        chat_id=update.effective_chat.id,
+        first_name=first_name,
+        session=session,
+        retry_on_unpaid=True,
+    )
+    status = res.get("status")
+
+    if status == "activated":
+        if not res.get("notified_here"):
+            await update.message.reply_text(
+                "✅ *Premium Access Activated!*\n\n"
+                "🎉 You now have unlimited access across all our bots!",
+                parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("🎬 Get Video", callback_data="next_video")]]
+                ),
+            )
+        return
+
+    if status == "already_paid":
+        await update.message.reply_text(
+            "✅ *This payment has already been activated!*\n\n"
+            "Click below to start watching unlimited videos 🍿",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("🎬 Get Video", callback_data="next_video")]]
+            ),
+        )
+        return
+
+    if status == "wrong_user":
+        await update.message.reply_text("❌ This payment link belongs to another user!")
+        return
+
+    if status in ("invalid_token", "not_found"):
+        await update.message.reply_text(
+            "❌ Invalid or expired payment link.\n\n"
+            "Please select a plan or use /buy to generate a fresh link."
+        )
+        return
+
+    if status == "amount_mismatch":
+        await update.message.reply_text(
+            "❌ Payment amount did not match the selected plan.\n\n"
+            "Please contact support via /help."
+        )
+        return
+
+    retry_markup = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🔄 Verify Payment Now", callback_data=f"sal_check_{token}")]]
+    )
+    if status == "unpaid":
+        await update.message.reply_text(
+            "⏳ *Payment Not Confirmed Yet*\n\n"
+            "SocialAdLinker has not confirmed this payment yet.\n"
+            "If you just paid, wait a few seconds and tap *Verify Payment Now* below.",
+            parse_mode="Markdown",
+            reply_markup=retry_markup,
+        )
+        return
+
+    await update.message.reply_text(
+        "⚠️ *Could Not Reach Payment Server*\n\n"
+        "Your payment link is still saved — please tap *Verify Payment Now* in a moment.",
+        parse_mode="Markdown",
+        reply_markup=retry_markup,
+    )
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /start command"""
     user = update.effective_user
@@ -1338,7 +1428,12 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     # Save user to file (persistent storage)
     add_user_to_file(user_id, first_name, username)
-    
+
+    # Handle SocialAdLinker paid redirect before channel gate so paid activations are never lost
+    is_sal_redirect = bool(context.args and len(context.args) > 0 and str(context.args[0]).startswith("sal_"))
+    if is_sal_redirect:
+        await _handle_sal_start_token(update, str(context.args[0]), user_id, first_name)
+
     # Check if user is a member of the mandatory channels
     all_joined, r1, r2, r3 = await check_channel_membership(context, user_id)
 
@@ -1352,6 +1447,9 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode='Markdown',
             reply_markup=_build_join_keyboard(r1, r2, r3)
         )
+        return
+
+    if is_sal_redirect:
         return
     
     # Check if user came from ad link (deep link with token)
@@ -1493,7 +1591,7 @@ Enjoy! 🍿
 
 
 async def buy_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle /buy — create a Razorpay payment link + QR code for premium subscription."""
+    """Handle /buy — create a SocialAdLinker payment link for premium subscription."""
     user = update.effective_user
     user_id = user.id
     first_name = user.first_name or "there"
@@ -1518,8 +1616,8 @@ async def buy_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-    days = RZP_HOURS // 24
-    amount_inr = RZP_AMOUNT / 100
+    days = max(1, SAL_HOURS // 24)
+    amount_inr = max(1, round(SAL_AMOUNT / 100))
 
     # Send "creating link…" placeholder so user knows something is happening
     wait_msg = await update.message.reply_text(
@@ -1528,7 +1626,9 @@ async def buy_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     session = await _get_http_session()
-    payment_url, qr_url = await create_payment_link(user_id, first_name, session)
+    payment_url, sal_token, _ = await create_payment_link(
+        user_id, update.effective_chat.id, first_name, session
+    )
 
     # Delete the placeholder
     try:
@@ -1539,51 +1639,35 @@ async def buy_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
 
-    if not payment_url:
+    if not payment_url or not sal_token:
         await update.message.reply_text(
             "❌ Could not create payment link right now.\n"
             "Please try again in a minute or contact admin."
         )
         return
 
-    keyboard = [
-        [InlineKeyboardButton(f"💳 Pay ₹{amount_inr:.0f} — Get {days}-Day Premium", url=payment_url)],
-        [InlineKeyboardButton("💬 Need Help?", url="https://t.me/videos69Admin_Bot")],
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
+    reply_markup = _build_sal_payment_markup(
+        short_url=payment_url,
+        sal_token=sal_token,
+        pay_label=f"💳 Pay ₹{amount_inr} — Get {days}-Day Premium",
+    )
 
-    # Send QR code image first
-    try:
-        await context.bot.send_photo(
-            chat_id=update.effective_chat.id,
-            photo=qr_url,
-            caption=(
-                f"📱 *Scan QR or tap the button below to pay*\n\n"
-                f"💎 *{days}-Day Premium Plan — ₹{amount_inr:.0f}*\n\n"
-                f"✅ Unlimited videos for *{days} days*\n"
-                f"✅ *100 downloads* per day\n"
-                f"✅ Works across *all our bots*\n\n"
-                f"🔒 *Safe & secure* — powered by Razorpay\n\n"
-                f"⚡ Premium activates *automatically* within seconds of payment!"
-            ),
-            parse_mode='Markdown',
-            reply_markup=reply_markup
-        )
-    except Exception as e:
-        print(f"⚠️ [BUY] Could not send QR photo: {e} — sending text fallback")
-        await update.message.reply_text(
-            f"💎 *{days}-Day Premium — ₹{amount_inr:.0f}*\n\n"
-            f"✅ Unlimited videos for *{days} days*\n"
-            f"✅ *100 downloads* per day\n"
-            f"✅ Works across *all our bots*\n\n"
-            f"⚡ Premium activates *automatically* after payment!",
-            parse_mode='Markdown',
-            reply_markup=reply_markup
-        )
+    pay_msg = await update.message.reply_text(
+        f"💎 *{days}-Day Premium — ₹{amount_inr}*\n\n"
+        f"✅ Unlimited videos for *{days} days*\n"
+        f"✅ *100 downloads* per day\n"
+        f"✅ Works across *all our bots*\n\n"
+        f"1️⃣ Tap *Pay ₹{amount_inr}* below and complete checkout\n"
+        f"2️⃣ You'll return here automatically & Premium activates instantly!\n\n"
+        f"🔒 *Safe & secure* — powered by SocialAdLinker",
+        parse_mode='Markdown',
+        reply_markup=reply_markup
+    )
+    await store_pay_message_id(sal_token, pay_msg.message_id)
 
 
 async def admin_payments_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin /payments — show recent Razorpay payment records."""
+    """Admin /payments — show recent payment records."""
     if not _is_admin(update.effective_user.id):
         await update.message.reply_text("⛔ You are not authorized to use this command.")
         return
@@ -1593,13 +1677,14 @@ async def admin_payments_command(update: Update, context: ContextTypes.DEFAULT_T
         await update.message.reply_text("ℹ️ No payment records found yet.")
         return
 
-    lines = ["💳 *Recent Razorpay Payments (last 10)*\n"]
+    lines = ["💳 *Recent Payments (last 10)*\n"]
     for p in payments:
         status_icon = "✅" if p['status'] == 'paid' else "⏳"
         amount_inr = p['amount_paise'] / 100
         paid_at = p.get('paid_at') or '—'
+        tag = "SAL" if p.get("provider") == "socialadlinker" else "RZP"
         lines.append(
-            f"{status_icon} uid=`{p['user_id']}` | "
+            f"{status_icon} [{tag}] uid=`{p['user_id']}` | "
             f"₹{amount_inr:.0f} | {p['premium_hours']//24}d | "
             f"{p['status']} | {paid_at[:16]}"
         )
@@ -2327,9 +2412,10 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                      "Could not process download request. Please try again."
             )
 
-    elif query.data.startswith('rzp_plan_'):
-        # User tapped a plan → create Razorpay QR Code → send QR image (from Razorpay CDN directly)
-        plan_key   = query.data[len('rzp_plan_'):]
+    elif query.data.startswith('sal_plan_') or query.data.startswith('rzp_plan_'):
+        # User tapped a plan → create SocialAdLinker paid short link → send pay button
+        prefix = 'sal_plan_' if query.data.startswith('sal_plan_') else 'rzp_plan_'
+        plan_key   = query.data[len(prefix):]
         user_id    = query.from_user.id
         chat_id    = query.message.chat_id
         first_name = query.from_user.first_name or "there"
@@ -2339,25 +2425,25 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
 
-        plan = RZP_PLANS.get(plan_key)
+        plan = SAL_PLANS.get(plan_key)
         if not plan:
             await context.bot.send_message(chat_id=chat_id, text="❌ Unknown plan. Please try again.")
             return
 
         _, hours, amount_paise, plan_name, _ = plan
-        amount_inr = amount_paise / 100
+        amount_inr = max(1, round(amount_paise / 100))
         is_life    = (hours >= 87600)
         days_str   = "Lifetime" if is_life else f"{hours // 24} day{'s' if hours // 24 != 1 else ''}"
 
-        # Show placeholder while Razorpay creates the QR Code
+        # Show placeholder while SocialAdLinker creates the paid link
         wait_msg = await context.bot.send_message(
             chat_id=chat_id,
-            text=f"⏳ Generating *{plan_name}* payment QR...\nPlease wait!",
+            text=f"⏳ Generating *{plan_name}* payment link...\nPlease wait!",
             parse_mode='Markdown'
         )
 
         session = await _get_http_session()
-        image_url, qr_id, pl_id = await create_qr_code_for_plan(
+        short_url, sal_token, _ = await create_payment_link_for_plan(
             user_id, chat_id, first_name, plan_key, session
         )
 
@@ -2367,44 +2453,90 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
 
-        if not image_url or not pl_id:
+        if not short_url or not sal_token:
             await context.bot.send_message(
                 chat_id=chat_id,
                 text=(
-                    "❌ Could not generate payment QR. Please try again or contact admin.\n\n"
+                    "❌ Could not generate payment link. Please try again or contact admin.\n\n"
                     "_If the issue persists, use_ /help _to reach support._"
                 ),
                 parse_mode='Markdown'
             )
             return
 
-        # Send Razorpay's own QR image (no external service — Razorpay CDN hosts it)
+        reply_markup = _build_sal_payment_markup(
+            short_url=short_url,
+            sal_token=sal_token,
+            pay_label=f"💳 Pay ₹{amount_inr} Now ({days_str})",
+        )
         try:
-            qr_msg = await context.bot.send_photo(
-                chat_id=chat_id,
-                photo=image_url,
-                caption=(
-                    f"💳 *Pay ₹{amount_inr:.0f} — {plan_name}*\n\n"
-                    f"1️⃣ Open GPay / PhonePe / Paytm\n"
-                    f"2️⃣ Scan the QR code above\n"
-                    f"3️⃣ Pay ₹{amount_inr:.0f}\n\n"
-                    f"⚡ Premium activates *automatically* within seconds of payment!"
-                ),
-                parse_mode='Markdown'
-            )
-            await store_qr_message_id(pl_id, qr_msg.message_id)
-            # Also store the plan-selection message ID so it's deleted on payment
-            await store_limit_message_id(pl_id, query.message.message_id)
-        except Exception as e:
-            logger.error(f"[rzp_plan] QR photo failed: {e}")
-            await context.bot.send_message(
+            pay_msg = await context.bot.send_message(
                 chat_id=chat_id,
                 text=(
-                    f"💳 *{plan_name} — ₹{amount_inr:.0f}*\n"
-                    f"QR ID: `{qr_id}`\n\n"
-                    f"⚡ Premium activates automatically after payment!"
+                    f"💳 *Pay ₹{amount_inr} — {plan_name}*\n\n"
+                    f"⏰ Duration: *{days_str}*\n"
+                    f"✅ Unlimited videos & 100 downloads/day\n"
+                    f"✅ Works across *all our bots*\n\n"
+                    f"1️⃣ Tap *Pay ₹{amount_inr} Now* below\n"
+                    f"2️⃣ Complete UPI / Card / Wallet checkout\n"
+                    f"3️⃣ You'll be redirected back here & Premium activates *automatically*!\n\n"
+                    f"_Or tap \"Already Paid? Verify & Activate\" right after paying._"
                 ),
-                parse_mode='Markdown'
+                parse_mode='Markdown',
+                reply_markup=reply_markup
+            )
+            await store_pay_message_id(sal_token, pay_msg.message_id)
+            # Also store the plan-selection message ID so it's deleted on payment
+            await store_limit_message_id(sal_token, query.message.message_id)
+        except Exception as e:
+            logger.error(f"[sal_plan] Payment prompt send failed: {e}")
+
+    elif query.data.startswith('sal_check_'):
+        sal_token  = query.data[len('sal_check_'):]
+        user_id    = query.from_user.id
+        chat_id    = query.message.chat_id
+        first_name = query.from_user.first_name or "there"
+
+        session = await _get_http_session()
+        res = await verify_and_activate_sal_token(
+            token=sal_token,
+            user_id=user_id,
+            chat_id=chat_id,
+            first_name=first_name,
+            session=session,
+            retry_on_unpaid=False,
+        )
+        status = res.get("status")
+
+        alert_map = {
+            "activated":       ("🎉 Payment verified! Premium Activated!", False),
+            "already_paid":    ("✅ This payment has already been activated!", True),
+            "wrong_user":      ("❌ This payment link belongs to another user.", True),
+            "not_found":       ("❌ Payment link not found. Please generate a new one.", True),
+            "invalid_token":   ("❌ Invalid payment link. Please generate a new one.", True),
+            "amount_mismatch": ("❌ Payment amount mismatch. Please contact /help.", True),
+            "unpaid":          ("⏳ Payment not received yet.\n\nPlease complete checkout via the Pay button above first, then tap Verify again.", True),
+            "api_error":       ("⚠️ Verification server temporarily unreachable. Please try again in a few seconds.", True),
+            "grant_failed":    ("⚠️ Could not activate premium yet. Please tap Verify again or contact /help.", True),
+        }
+        alert_text, show_alert = alert_map.get(status, ("⚠️ Unknown status. Please try again.", True))
+        try:
+            await context.bot.answer_callback_query(
+                callback_query_id=query.id,
+                text=alert_text,
+                show_alert=show_alert,
+            )
+        except Exception:
+            pass
+
+        if status == "activated" and not res.get("notified_here"):
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="✅ *Premium Activated!*\n\nClick below to watch unlimited videos! 🍿",
+                parse_mode='Markdown',
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("🎬 Get Video", callback_data='next_video')]]
+                ),
             )
 
 
@@ -2560,11 +2692,11 @@ async def post_init(application: Application):
         name="startup_pending_deletion_cleanup"
     )
 
-    # 7. Start Razorpay webhook server (background aiohttp server)
+    # 7. Initialize SocialAdLinker payment integration & shared DB schema
     try:
-        await start_webhook_server(application, ADMIN_USER_ID, BOT_USERNAME)
+        await init_socialadlinker_payments(application, ADMIN_USER_ID, BOT_USERNAME)
     except Exception as e:
-        logger.error("❌ Razorpay webhook server failed to start: %s", e)
+        logger.error("❌ SocialAdLinker payment init failed: %s", e)
 
     # 8. Report actual connected bot info
     try:
@@ -2578,8 +2710,6 @@ async def post_init(application: Application):
 
 async def post_shutdown(application: Application):
     """Clean shutdown: flush all dirty writes and close all DB/HTTP connections."""
-    # Stop Razorpay webhook server first
-    await stop_webhook_server()
     # Cancel both flush loops (each catches CancelledError and does final flush)
     stop_flush_loop()              # user_states flush loop
     if _bot_users_flush_task and not _bot_users_flush_task.done():
@@ -2826,7 +2956,7 @@ async def admin_buypattern_command(update: Update, context: ContextTypes.DEFAULT
 
     await update.message.reply_text("📊 Analysing buying patterns… please wait.")
 
-    SHARED_DB = os.getenv("SHARED_PREMIUM_DB", "/home/ubuntu/premium_shared.db")
+    SHARED_DB = _get_payments_db_path()
     try:
         async with aiosqlite.connect(SHARED_DB) as db:
             db.row_factory = aiosqlite.Row
@@ -3057,11 +3187,11 @@ async def check_expired_premiums_job(context: ContextTypes.DEFAULT_TYPE):
                 continue
             # Build renewal keyboard — paid plan buttons only (no ad links, no hidden plans)
             keyboard = []
-            if RZP_PLANS:
-                for k, v in RZP_PLANS.items():
+            if SAL_PLANS:
+                for k, v in SAL_PLANS.items():
                     if k in _HIDDEN_PLAN_KEYS:
                         continue
-                    keyboard.append([InlineKeyboardButton(v[0], callback_data=f'rzp_plan_{k}')])
+                    keyboard.append([InlineKeyboardButton(v[0], callback_data=f'sal_plan_{k}')])
             if not keyboard:
                 keyboard.append([InlineKeyboardButton("🔥▶️ Watch Ad → Get FREE Premium! 🎁", callback_data='watch_ad')])
 
@@ -3094,7 +3224,7 @@ async def check_expired_premiums_job(context: ContextTypes.DEFAULT_TYPE):
             offer_keyboard = InlineKeyboardMarkup([[
                 InlineKeyboardButton(
                     "🔥💎 Lifetime — ₹4̶9̶5̶ ➡️ ₹49 — 90% OFF — Grab Now!",
-                    callback_data="rzp_plan_lifetime_loyalty"
+                    callback_data="sal_plan_lifetime_loyalty"
                 )
             ]])
             await context.bot.send_message(
