@@ -1,6 +1,7 @@
 import os
 import json
 import copy
+import html as _html
 import asyncio
 from dotenv import load_dotenv
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -10,10 +11,178 @@ from telegram.ext import (
 )
 from telegram.request import HTTPXRequest
 
+from bot_fleet import (
+    DEFAULT_ENV_FILE,
+    _get_shared_db_path,
+    _norm_token,
+    mask_token,
+    validate_bot_token,
+    resolve_target_slot,
+    update_env_bot_token,
+    upsert_bot_in_working_list,
+    enqueue_replace_token_command,
+    is_fleet_process_alive,
+    format_fleet_status_from_db,
+)
+
 load_dotenv()
 
 ADMIN_BOT_TOKEN = "8655582748:AAEyQ7ircQeVJGOmBxiWKDkwZDfqNAUA25g"
 ADMIN_USER_ID   = 7708376300  # @Deep12048
+
+
+async def fleet_status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show live fleet slot statuses from premium_shared.db + .env (/fleet, /botstatus)."""
+    user = update.effective_user
+    if not user or user.id != ADMIN_USER_ID:
+        if update.message:
+            await update.message.reply_text("⛔ This command is restricted to the Admin.")
+        return
+
+    db_path = _get_shared_db_path(DEFAULT_ENV_FILE)
+    text_html = await format_fleet_status_from_db(db_path, env_path=DEFAULT_ENV_FILE)
+    await update.message.reply_text(text_html, parse_mode='HTML')
+
+
+async def replacetoken_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Validate a new bot token, update .env + working_bots.json, and hot-swap live (/replacetoken)."""
+    user = update.effective_user
+    if not user or user.id != ADMIN_USER_ID:
+        if update.message:
+            await update.message.reply_text("⛔ This command is restricted to the Admin.")
+        return
+
+    env_path = DEFAULT_ENV_FILE
+    db_path = _get_shared_db_path(env_path)
+    wb_path = WORKING_BOTS_FILE
+
+    args = list(context.args or [])
+    if len(args) < 2:
+        status_block = await format_fleet_status_from_db(db_path, env_path=env_path)
+        await update.message.reply_text(
+            "🔑 <b>REPLACE BANNED BOT TOKEN LIVE</b>\n\n"
+            "<b>Usage:</b>\n"
+            "<code>/replacetoken &lt;slot|@old_bot&gt; &lt;new_token&gt; [emoji]</code>\n\n"
+            "<b>Examples:</b>\n"
+            "• <code>/replacetoken 4 8123456789:AA...</code>\n"
+            "• <code>/replacetoken @oldbannedbot 8123456789:AA... 🔥</code>\n\n"
+            "<i>Validates via Telegram getMe, updates .env &amp; working_bots.json, "
+            "and hot-starts only that bot slot without restarting the other bots.</i>\n\n"
+            f"{status_block}",
+            parse_mode='HTML',
+        )
+        return
+
+    target_arg = args[0].strip()
+    new_token = args[1].strip()
+    custom_tag = " ".join(args[2:]).strip() if len(args) >= 3 else ""
+
+    slot_info, merged, resolve_err = await resolve_target_slot(target_arg, db_path=db_path, env_path=env_path)
+    if not slot_info:
+        avail_lines = "\n".join(
+            f"• <b>#{r['slot']}</b> {_html.escape('@' + r['username'] if r['username'] else '(unknown)')} "
+            f"({_html.escape(r['status'])})"
+            for r in merged[:15]
+        )
+        msg = f"❌ {_html.escape(resolve_err)}"
+        if avail_lines:
+            msg += f"\n\n<b>Known Slots:</b>\n{avail_lines}"
+        await update.message.reply_text(msg, parse_mode='HTML')
+        return
+
+    target_slot = int(slot_info["slot"])
+    old_token = str(slot_info.get("token") or "")
+    old_username = str(slot_info.get("username") or "").strip().lstrip("@")
+    norm_new = _norm_token(new_token)
+
+    for other in merged:
+        if int(other["slot"]) != target_slot and other.get("token") and _norm_token(other["token"]) == norm_new:
+            other_u = f"@{other['username']}" if other.get("username") else f"Slot #{other['slot']}"
+            await update.message.reply_text(
+                f"⚠️ This token is already configured in <b>Slot #{other['slot']}</b> ({_html.escape(other_u)}).\n"
+                "Please supply a unique bot token.",
+                parse_mode='HTML',
+            )
+            return
+
+    ok, bot_info, err_msg = await validate_bot_token(norm_new)
+    if not ok or not bot_info:
+        await update.message.reply_text(
+            f"❌ <b>Token Validation Failed</b>\n\n{_html.escape(err_msg)}\n\n"
+            "No changes were made to <code>.env</code> or <code>working_bots.json</code>.",
+            parse_mode='HTML',
+        )
+        return
+
+    new_username = str(bot_info.get("username") or "").strip().lstrip("@")
+    bot_id = bot_info.get("id", "")
+
+    env_ok, env_note = update_env_bot_token(
+        target_slot=target_slot,
+        old_token=old_token,
+        new_token=norm_new,
+        new_username=new_username,
+        env_path=env_path,
+    )
+    if not env_ok:
+        await update.message.reply_text(
+            f"❌ Failed updating <code>.env</code>: {_html.escape(env_note)}",
+            parse_mode='HTML',
+        )
+        return
+
+    wb_action, wb_tag = upsert_bot_in_working_list(
+        new_username=new_username,
+        old_username=old_username,
+        tag=custom_tag,
+        working_bots_path=wb_path,
+        default_data=DEFAULT_BOTS_DATA,
+        emojis_pool=UNIQUE_BOT_EMOJIS,
+    )
+
+    try:
+        cmd_id = await enqueue_replace_token_command(
+            db_path=db_path,
+            slot=target_slot,
+            old_token=old_token,
+            old_username=old_username,
+            new_token=norm_new,
+            new_username=new_username,
+            requested_by=user.id,
+        )
+        fleet_alive = await is_fleet_process_alive(db_path)
+        swap_line = (
+            f"🚀 <b>Live Hot-Swap:</b> Queued (#{cmd_id}) — starting in ~3s without restarting other bots."
+            if fleet_alive
+            else f"⏸️ <b>Live Hot-Swap:</b> Queued (#{cmd_id}) — <i>fleet script appears offline; new token will run on next start.</i>"
+        )
+    except Exception as db_exc:
+        print(f"⚠️ Failed enqueueing replace_token command: {db_exc}", flush=True)
+        swap_line = f"⚠️ <b>Queue Warning:</b> Updated .env, but DB queue failed ({_html.escape(str(db_exc)[:120])})."
+
+    old_disp = f"@{old_username}" if old_username else f"Slot #{target_slot}"
+    new_disp = f"@{new_username}" if new_username else "(no username)"
+    wb_labels = {
+        "replaced": f"Replaced {old_disp} -> {new_disp} ({wb_tag})",
+        "added": f"Added {new_disp} ({wb_tag})",
+        "updated": f"Updated tag for {new_disp} ({wb_tag})",
+        "already_present": f"{new_disp} already present ({wb_tag})",
+        "skipped": "Skipped (no username)",
+        "error": "Failed updating working_bots.json",
+    }
+
+    await update.message.reply_text(
+        "✅ <b>BOT TOKEN REPLACED</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"🤖 <b>Bot Slot:</b> #{target_slot}\n"
+        f"🔄 <b>Old Bot:</b> {_html.escape(old_disp)}\n"
+        f"🆕 <b>New Bot:</b> {_html.escape(new_disp)} (ID: <code>{_html.escape(str(bot_id))}</code>)\n"
+        f"🔑 <b>New Token:</b> <code>{_html.escape(mask_token(norm_new))}</code>\n"
+        f"⚙️ <b>.env:</b> {_html.escape(env_note)}\n"
+        f"📋 <b>working_bots.json:</b> {_html.escape(wb_labels.get(wb_action, wb_action))}\n"
+        f"{swap_line}",
+        parse_mode='HTML',
+    )
 
 WORKING_BOTS_FILE = os.path.join(os.path.dirname(__file__), "working_bots.json")
 MSG_MAP_FILE      = os.path.join(os.path.dirname(__file__), "msg_map.json")
@@ -228,6 +397,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"2. They are forwarded directly to you\n"
             f"3. <b>Reply</b> to any forwarded message to respond\n\n"
             f"🤖 <b>Bot Management Commands:</b>\n"
+            f"📡 <code>/fleet</code> — View live status of all bot slots\n"
+            f"🔑 <code>/replacetoken &lt;slot|@old&gt; &lt;token&gt;</code> — Hot-swap banned bot token live\n"
             f"➕ <code>/addbot @bot [tag]</code> — Add/update bot\n"
             f"🔄 <code>/replacebot @old @new [tag]</code> — Replace banned bot\n"
             f"➖ <code>/delbot @bot</code> — Remove a bot\n"
@@ -709,6 +880,9 @@ def main():
         )
 
         application.add_handler(CommandHandler("start", start_command))
+        application.add_handler(CommandHandler("fleet", fleet_status_command))
+        application.add_handler(CommandHandler("botstatus", fleet_status_command))
+        application.add_handler(CommandHandler("replacetoken", replacetoken_command))
         application.add_handler(CommandHandler("bots", bots_command))
         application.add_handler(CommandHandler("botlist", bots_command))
         application.add_handler(CommandHandler("addbot", addbot_command))

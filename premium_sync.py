@@ -452,7 +452,7 @@ async def get_all_premium_users_synced() -> Dict[int, datetime]:
 
 
 async def register_bot_token(token: str, username: str):
-    """Register a bot token so webhook can send notifications from all bots."""
+    """Register a bot token so payment handlers can send notifications from all bots."""
     if not _db_ready or not token:
         return
     async with _write_lock:
