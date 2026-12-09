@@ -68,66 +68,117 @@ def _admin_user_id() -> int:
         return DEFAULT_ADMIN_USER_ID
 
 
-def load_bot_configs() -> list[dict]:
-    """Load 1..N bot tokens from environment (.env).
+def _parse_int_opt(val: object, default: Optional[int] = None) -> Optional[int]:
+    """Parse an integer env value safely, returning default when empty or invalid."""
+    if val is None:
+        return default
+    s = str(val).strip()
+    if not s:
+        return default
+    try:
+        return int(s)
+    except ValueError:
+        return default
 
-    Supports (in priority/merge order):
-      1. BOT_TOKENS="tok1,tok2,..." (comma, semicolon, or whitespace separated)
-      2. BOT_TOKEN_1 .. BOT_TOKEN_50 (sorted numerically, with optional BOT_USERNAME_1..50)
-      3. Fallback: single BOT_TOKEN (with optional BOT_USERNAME)
-    """
-    configs: list[dict] = []
-    seen_tokens: set[str] = set()
 
-    username_list = [
+def _build_configs_from_map(env_map: dict[str, str]) -> list[dict]:
+    """Build per-slot 1..N bot configs (token, username, channel, message range) from an env mapping."""
+    list_tokens = _split_bot_tokens(env_map.get("BOT_TOKENS", ""))
+    list_usernames = [
         u.strip().lstrip("@")
-        for u in re.split(r"[,;\s]+", os.getenv("BOT_USERNAMES", "").strip())
+        for u in re.split(r"[,;\s]+", str(env_map.get("BOT_USERNAMES", "") or "").strip())
         if u.strip()
     ]
+    list_channel_ids = [
+        c.strip()
+        for c in re.split(r"[,;\s]+", str(env_map.get("CHANNEL_IDS", "") or "").strip())
+        if c.strip()
+    ]
+    list_max_ids = [
+        m.strip()
+        for m in re.split(r"[,;\s]+", str(env_map.get("MAX_MESSAGE_IDS", "") or "").strip())
+        if m.strip()
+    ]
 
-    def _add(raw_tok: str, hint_uname: str = ""):
-        tok = _norm_token(raw_tok)
+    slot_tokens: dict[int, str] = {}
+    for idx, tok in enumerate(list_tokens, start=1):
+        slot_tokens[idx] = tok
+
+    for k, v in env_map.items():
+        m = re.fullmatch(r"BOT_TOKEN_(\d+)", str(k).strip())
+        if m and v and _norm_token(v):
+            slot_tokens[int(m.group(1))] = _norm_token(v)
+
+    if 1 not in slot_tokens:
+        single_tok = _norm_token(env_map.get("BOT_TOKEN", ""))
+        if single_tok:
+            slot_tokens[1] = single_tok
+
+    global_cid = _parse_int_opt(env_map.get("CHANNEL_ID"))
+    global_cuname = str(env_map.get("CHANNEL_USERNAME") or "").strip().lstrip("@")
+    global_min = max(1, _parse_int_opt(env_map.get("MIN_MESSAGE_ID"), 1) or 1)
+    global_max = max(global_min, _parse_int_opt(env_map.get("MAX_MESSAGE_ID"), 10) or 10)
+
+    configs: list[dict] = []
+    seen_tokens: set[str] = set()
+    for slot_num in sorted(slot_tokens.keys()):
+        tok = slot_tokens[slot_num]
         if not tok or tok in seen_tokens:
-            return
+            continue
         seen_tokens.add(tok)
-        slot_num = len(configs) + 1
+
+        hint_uname = str(env_map.get(f"BOT_USERNAME_{slot_num}", "") or "").strip().lstrip("@")
+        if not hint_uname and 0 <= slot_num - 1 < len(list_usernames):
+            hint_uname = list_usernames[slot_num - 1]
+        if not hint_uname and slot_num == 1:
+            hint_uname = str(env_map.get("BOT_USERNAME", "") or "").strip().lstrip("@")
+
+        raw_cid = env_map.get(f"CHANNEL_ID_{slot_num}", "")
+        if not str(raw_cid or "").strip() and 0 <= slot_num - 1 < len(list_channel_ids):
+            raw_cid = list_channel_ids[slot_num - 1]
+        slot_cid = _parse_int_opt(raw_cid)
+        slot_cuname = str(env_map.get(f"CHANNEL_USERNAME_{slot_num}", "") or "").strip().lstrip("@")
+
+        if slot_cid is not None:
+            ch_id = slot_cid
+            ch_uname = slot_cuname
+            ch_ident: object = slot_cid
+        elif slot_cuname:
+            ch_id = None
+            ch_uname = slot_cuname
+            ch_ident = f"@{slot_cuname}"
+        else:
+            ch_id = global_cid
+            ch_uname = global_cuname
+            ch_ident = global_cid if global_cid is not None else (f"@{global_cuname}" if global_cuname else -1003067861005)
+
+        min_id = max(1, _parse_int_opt(env_map.get(f"MIN_MESSAGE_ID_{slot_num}"), global_min) or global_min)
+        raw_max = env_map.get(f"MAX_MESSAGE_ID_{slot_num}", "")
+        if not str(raw_max or "").strip() and 0 <= slot_num - 1 < len(list_max_ids):
+            raw_max = list_max_ids[slot_num - 1]
+        max_id = _parse_int_opt(raw_max, global_max)
+        if max_id is None:
+            max_id = global_max
+        max_id = max(min_id, max_id)
+
         configs.append({
             "slot": slot_num,
             "token": tok,
-            "hint_username": (hint_uname or "").strip().lstrip("@"),
+            "hint_username": hint_uname,
             "masked": mask_token(tok),
+            "channel_id": ch_id,
+            "channel_username": ch_uname,
+            "channel_identifier": ch_ident,
+            "min_message_id": min_id,
+            "max_message_id": max_id,
         })
 
-    # 1. BOT_TOKENS comma/newline list
-    raw_list = os.getenv("BOT_TOKENS", "").strip()
-    if raw_list:
-        for idx, entry in enumerate(re.split(r"[,;\s]+", raw_list)):
-            entry = entry.strip()
-            if entry:
-                hint = username_list[idx] if idx < len(username_list) else ""
-                _add(entry, hint)
-
-    # 2. BOT_TOKEN_1, BOT_TOKEN_2, ... numbered vars
-    numbered: list[tuple[int, str, str]] = []
-    for k, v in os.environ.items():
-        m = re.fullmatch(r"BOT_TOKEN_(\d+)", k.strip())
-        if m and v and v.strip():
-            idx = int(m.group(1))
-            hint = os.getenv(f"BOT_USERNAME_{idx}", "").strip().lstrip("@")
-            if not hint and 0 <= idx - 1 < len(username_list):
-                hint = username_list[idx - 1]
-            numbered.append((idx, v.strip(), hint))
-    for _, tok, hint in sorted(numbered, key=lambda item: item[0]):
-        _add(tok, hint)
-
-    # 3. Single-bot fallback (BOT_TOKEN)
-    if not configs:
-        single_tok = os.getenv("BOT_TOKEN", "").strip()
-        single_uname = os.getenv("BOT_USERNAME", "").strip().lstrip("@")
-        if single_tok:
-            _add(single_tok, single_uname)
-
     return configs
+
+
+def load_bot_configs() -> list[dict]:
+    """Load 1..N bot configs from environment (.env / os.environ)."""
+    return _build_configs_from_map(dict(os.environ))
 
 
 def classify_bot_error(exc: BaseException, from_get_me: bool = False) -> tuple[str, bool]:
@@ -353,61 +404,7 @@ def load_bot_configs_from_env_file(env_path: Optional[str] = None) -> list[dict]
     env_map = _read_env_map(env_path)
     if not env_map:
         return load_bot_configs()
-
-    numbered: list[tuple[int, str]] = []
-    for k, v in env_map.items():
-        m = re.fullmatch(r"BOT_TOKEN_(\d+)", k.strip())
-        if m and v and _norm_token(v):
-            numbered.append((int(m.group(1)), _norm_token(v)))
-    numbered.sort(key=lambda item: item[0])
-
-    list_tokens = _split_bot_tokens(env_map.get("BOT_TOKENS", ""))
-    single_tok = _norm_token(env_map.get("BOT_TOKEN", ""))
-
-    configs: list[dict] = []
-    if list_tokens and not numbered:
-        for idx, tok in enumerate(list_tokens, start=1):
-            hint = str(env_map.get(f"BOT_USERNAME_{idx}", "") or "").strip().lstrip("@")
-            configs.append({
-                "slot": idx,
-                "token": tok,
-                "masked": mask_token(tok),
-                "hint_username": hint,
-            })
-        return configs
-
-    if numbered:
-        for slot_num, tok in numbered:
-            hint = str(env_map.get(f"BOT_USERNAME_{slot_num}", "") or "").strip().lstrip("@")
-            configs.append({
-                "slot": slot_num,
-                "token": tok,
-                "masked": mask_token(tok),
-                "hint_username": hint,
-            })
-        # Also include trailing BOT_TOKENS entries if BOT_TOKENS has extra slots not covered by BOT_TOKEN_n
-        existing_slots = {c["slot"] for c in configs}
-        for idx, tok in enumerate(list_tokens, start=1):
-            if idx not in existing_slots:
-                hint = str(env_map.get(f"BOT_USERNAME_{idx}", "") or "").strip().lstrip("@")
-                configs.append({
-                    "slot": idx,
-                    "token": tok,
-                    "masked": mask_token(tok),
-                    "hint_username": hint,
-                })
-        configs.sort(key=lambda c: c["slot"])
-        return configs
-
-    if single_tok:
-        hint = str(env_map.get("BOT_USERNAME", "") or env_map.get("BOT_USERNAME_1", "") or "").strip().lstrip("@")
-        return [{
-            "slot": 1,
-            "token": single_tok,
-            "masked": mask_token(single_tok),
-            "hint_username": hint,
-        }]
-    return []
+    return _build_configs_from_map(env_map)
 
 
 async def validate_bot_token(
@@ -1009,6 +1006,11 @@ class BotSlotState:
     masked_token: str
     hint_username: str = ""
     username: str = ""
+    channel_id: Optional[int] = None
+    channel_username: str = ""
+    channel_identifier: object = None
+    min_message_id: int = 1
+    max_message_id: int = 10
     bot_id: Optional[int] = None
     application: object = None
     status: str = "starting"  # starting | running | degraded | dead | banned | conflict | stopped
@@ -1044,6 +1046,11 @@ class BotFleetManager:
                 masked_token=cfg["masked"],
                 hint_username=cfg.get("hint_username", ""),
                 username=cfg.get("hint_username", ""),
+                channel_id=cfg.get("channel_id"),
+                channel_username=cfg.get("channel_username", ""),
+                channel_identifier=cfg.get("channel_identifier"),
+                min_message_id=int(cfg.get("min_message_id") or 1),
+                max_message_id=int(cfg.get("max_message_id") or 10),
             )
             for cfg in configs
         ]
@@ -1060,6 +1067,12 @@ class BotFleetManager:
         self._command_task: Optional[asyncio.Task] = None
         self._start_single_bot_fn = None
         self._boot_iso: str = _now_utc().isoformat()
+
+    def get_slot_by_token(self, token: Optional[str]) -> Optional[BotSlotState]:
+        """Look up a managed BotSlotState by bot token."""
+        if not token:
+            return None
+        return self._by_token.get(_norm_token(token))
 
     async def _get_session(self) -> Optional[aiohttp.ClientSession]:
         if self._session_getter:
@@ -1392,6 +1405,19 @@ class BotFleetManager:
             os.environ[f"BOT_TOKEN_{target.slot}"] = norm_new
             if target.slot == 1 and _norm_token(os.getenv("BOT_TOKEN", "")) == old_norm:
                 os.environ["BOT_TOKEN"] = norm_new
+
+            # Refresh channel/message-range overrides from .env on disk if updated
+            try:
+                for env_cfg in load_bot_configs_from_env_file():
+                    if int(env_cfg["slot"]) == target.slot:
+                        target.channel_id = env_cfg.get("channel_id")
+                        target.channel_username = env_cfg.get("channel_username", "")
+                        target.channel_identifier = env_cfg.get("channel_identifier")
+                        target.min_message_id = int(env_cfg.get("min_message_id") or 1)
+                        target.max_message_id = int(env_cfg.get("max_message_id") or 10)
+                        break
+            except Exception:
+                pass
 
             try:
                 await boot_fn(target, self)

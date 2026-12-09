@@ -70,6 +70,8 @@ CREATE TABLE IF NOT EXISTS users (
     ad_token           TEXT,
     downloaded_count   INTEGER NOT NULL DEFAULT 0,
     failed_message_ids TEXT    NOT NULL DEFAULT '[]',
+    seen_by_channel    TEXT    NOT NULL DEFAULT '{}',
+    failed_by_channel  TEXT    NOT NULL DEFAULT '{}',
     updated_at         TEXT    NOT NULL DEFAULT (datetime('now'))
 )
 """
@@ -81,8 +83,9 @@ CREATE INDEX IF NOT EXISTS idx_premium
 _UPSERT = """
 INSERT INTO users
     (user_id, seen_videos, hourly_count, last_reset, premium_until,
-     ad_link, ad_token, downloaded_count, failed_message_ids, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+     ad_link, ad_token, downloaded_count, failed_message_ids,
+     seen_by_channel, failed_by_channel, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
 ON CONFLICT(user_id) DO UPDATE SET
     seen_videos        = excluded.seen_videos,
     hourly_count       = excluded.hourly_count,
@@ -92,8 +95,42 @@ ON CONFLICT(user_id) DO UPDATE SET
     ad_token           = excluded.ad_token,
     downloaded_count   = excluded.downloaded_count,
     failed_message_ids = excluded.failed_message_ids,
+    seen_by_channel    = excluded.seen_by_channel,
+    failed_by_channel  = excluded.failed_by_channel,
     updated_at         = excluded.updated_at
 """
+
+
+def _des_channel_sets(raw: Any) -> Dict[str, Set[int]]:
+    """Deserialize JSON mapping {channel_key: [id, ...]} into {channel_key: set[int]}."""
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            return {}
+        return {
+            str(k): {int(x) for x in v}
+            for k, v in parsed.items()
+            if isinstance(v, list)
+        }
+    except Exception:
+        return {}
+
+
+def _ser_channel_sets(mapping: Any, cap: Optional[int] = None) -> str:
+    """Serialize {channel_key: set[int]} cleanly into JSON."""
+    if not isinstance(mapping, dict):
+        return "{}"
+    out: Dict[str, list] = {}
+    for k, v in mapping.items():
+        if not v:
+            continue
+        lst = list(v)
+        if cap and len(lst) > cap:
+            lst = lst[-cap:]
+        out[str(k)] = lst
+    return json.dumps(out)
 
 
 # ── Init ──────────────────────────────────────────────────────────────────────
@@ -112,6 +149,13 @@ async def init_db():
         await db.execute("PRAGMA cache_size=-32000")    # 32 MB page cache
         await db.execute(_CREATE_TABLE)
         await db.execute(_CREATE_IDX_PREMIUM)
+        # Auto-migrate existing DBs without losing data
+        async with db.execute("PRAGMA table_info(users)") as cur:
+            cols = {row[1] for row in await cur.fetchall()}
+        if "seen_by_channel" not in cols:
+            await db.execute("ALTER TABLE users ADD COLUMN seen_by_channel TEXT NOT NULL DEFAULT '{}'")
+        if "failed_by_channel" not in cols:
+            await db.execute("ALTER TABLE users ADD COLUMN failed_by_channel TEXT NOT NULL DEFAULT '{}'")
         await db.commit()
 
     # Load all existing rows into cache
@@ -154,6 +198,8 @@ async def _load_all_into_cache():
                     "ad_token":           row["ad_token"],
                     "downloaded_count":   row["downloaded_count"],
                     "failed_message_ids": set(json.loads(row["failed_message_ids"] or "[]")),
+                    "seen_by_channel":    _des_channel_sets(row["seen_by_channel"] if "seen_by_channel" in row.keys() else "{}"),
+                    "failed_by_channel":  _des_channel_sets(row["failed_by_channel"] if "failed_by_channel" in row.keys() else "{}"),
                 }
 
 
@@ -280,6 +326,8 @@ def _row_params(uid: int, state: Dict[str, Any]) -> tuple:
         state.get("ad_token"),
         state.get("downloaded_count", 0),
         json.dumps(fids_list),
+        _ser_channel_sets(state.get("seen_by_channel"), cap=MAX_SEEN_VIDEOS),
+        _ser_channel_sets(state.get("failed_by_channel")),
     )
 
 
@@ -325,6 +373,8 @@ def init_user_state_data(user_id: int, states: Dict[int, Dict[str, Any]]) -> Dic
         "ad_token":           None,
         "downloaded_count":   0,
         "failed_message_ids": set(),
+        "seen_by_channel":    {},
+        "failed_by_channel":  {},
     }
     states[user_id] = new_state
     save_user_state(user_id)
@@ -364,6 +414,9 @@ def get_stats(states: Dict[int, Dict[str, Any]]) -> Dict[str, Any]:
         if isinstance(puntil, datetime) and puntil > now:
             prem += 1
         videos += len(s.get("seen_videos", set()))
+        sbc = s.get("seen_by_channel")
+        if isinstance(sbc, dict):
+            videos += sum(len(v) for v in sbc.values())
     return {
         "total_users":          total,
         "premium_users":        prem,

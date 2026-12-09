@@ -165,6 +165,9 @@ MAX_MESSAGE_ID = int(os.getenv('MAX_MESSAGE_ID', '10'))  # Maximum message ID in
 _ALL_VIDEO_IDS: frozenset = frozenset(range(MIN_MESSAGE_ID, MAX_MESSAGE_ID + 1))
 _TOTAL_VIDEOS: int = len(_ALL_VIDEO_IDS)          # cached length, avoids len() call per request
 _FAST_PATH_THRESHOLD: int = int(_TOTAL_VIDEOS * 0.8)  # integer, avoids float multiply per request
+_CATALOG_CACHE: dict[tuple[int, int], tuple[frozenset, int]] = {
+    (MIN_MESSAGE_ID, MAX_MESSAGE_ID): (_ALL_VIDEO_IDS, _FAST_PATH_THRESHOLD)
+}
 
 # Module-level IST offset — avoids re-creating timedelta on EVERY request
 _IST_OFFSET = timedelta(hours=5, minutes=30)
@@ -222,7 +225,36 @@ def _get_bot_username(context=None) -> str:
     """Resolve active bot @username from handler/job context, falling back to BOT_USERNAME."""
     if context is not None and getattr(context, "bot", None) and getattr(context.bot, "username", None):
         return str(context.bot.username).lstrip("@")
+    tok = _get_bot_token(context)
+    if _fleet_manager and tok:
+        slot = _fleet_manager.get_slot_by_token(tok)
+        if slot and (slot.username or slot.hint_username):
+            return (slot.username or slot.hint_username).lstrip("@")
     return str(BOT_USERNAME or "").lstrip("@")
+
+
+def _get_slot_video_config(context=None) -> tuple[object, str, int, int, frozenset, int]:
+    """Return (channel_identifier, channel_key, min_id, max_id, catalog_frozenset, fast_threshold)
+    for the active bot slot, falling back to module globals if single-bot/unregistered.
+    """
+    ch_ident: object = CHANNEL_IDENTIFIER
+    min_id = MIN_MESSAGE_ID
+    max_id = MAX_MESSAGE_ID
+    tok = _get_bot_token(context)
+    if _fleet_manager and tok:
+        slot = _fleet_manager.get_slot_by_token(tok)
+        if slot is not None:
+            if slot.channel_identifier is not None:
+                ch_ident = slot.channel_identifier
+            min_id = max(1, int(getattr(slot, "min_message_id", MIN_MESSAGE_ID) or MIN_MESSAGE_ID))
+            max_id = max(min_id, int(getattr(slot, "max_message_id", MAX_MESSAGE_ID) or MAX_MESSAGE_ID))
+
+    cached = _CATALOG_CACHE.get((min_id, max_id))
+    if cached is None:
+        cat = frozenset(range(min_id, max_id + 1))
+        cached = (cat, int(len(cat) * 0.8))
+        _CATALOG_CACHE[(min_id, max_id)] = cached
+    return ch_ident, str(ch_ident), min_id, max_id, cached[0], cached[1]
 
 
 def _build_http_request() -> HTTPXRequest:
@@ -335,7 +367,7 @@ async def _delete_all_pending_deletions_db(bot_token: str = ""):
 
 # ── Persistent Video Ratings ─────────────────────────────────────────────────
 async def _init_ratings_table(db):
-    """Create video_ratings and user_votes tables."""
+    """Create legacy and channel-scoped video_ratings and user_votes tables."""
     await db.execute("""
         CREATE TABLE IF NOT EXISTS video_ratings (
             message_id INTEGER PRIMARY KEY,
@@ -351,15 +383,48 @@ async def _init_ratings_table(db):
             PRIMARY KEY (user_id, message_id)
         )
     """)
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS channel_video_ratings (
+            channel_key TEXT NOT NULL,
+            message_id INTEGER NOT NULL,
+            likes INTEGER NOT NULL DEFAULT 0,
+            dislikes INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (channel_key, message_id)
+        )
+    """)
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS channel_user_votes (
+            user_id INTEGER NOT NULL,
+            channel_key TEXT NOT NULL,
+            message_id INTEGER NOT NULL,
+            vote_type TEXT NOT NULL,
+            PRIMARY KEY (user_id, channel_key, message_id)
+        )
+    """)
     await db.commit()
 
-async def _get_video_rating_buttons(message_id: int) -> list[InlineKeyboardButton]:
+
+def _use_legacy_ratings_table(channel_key: str) -> bool:
+    return not channel_key or str(channel_key) == str(CHANNEL_IDENTIFIER)
+
+
+async def _get_video_rating_buttons(message_id: int, channel_key: str = "") -> list[InlineKeyboardButton]:
     """Returns a list with Like, Percentage, and Dislike buttons."""
     likes = 0
     dislikes = 0
     try:
         async with aiosqlite.connect("user_states.db") as db:
-            async with db.execute("SELECT likes, dislikes FROM video_ratings WHERE message_id = ?", (message_id,)) as cur:
+            if _use_legacy_ratings_table(channel_key):
+                cur = await db.execute(
+                    "SELECT likes, dislikes FROM video_ratings WHERE message_id = ?",
+                    (message_id,),
+                )
+            else:
+                cur = await db.execute(
+                    "SELECT likes, dislikes FROM channel_video_ratings WHERE channel_key = ? AND message_id = ?",
+                    (str(channel_key), message_id),
+                )
+            async with cur:
                 row = await cur.fetchone()
                 if row:
                     likes, dislikes = row[0], row[1]
@@ -379,43 +444,97 @@ async def _get_video_rating_buttons(message_id: int) -> list[InlineKeyboardButto
         InlineKeyboardButton("👎 Dislike", callback_data=f"vote_dislike_{message_id}")
     ]
 
-async def _record_video_vote(user_id: int, message_id: int, vote_type: str) -> tuple[bool, str]:
-    """Records a vote (like or dislike) and returns (changed, message)."""
+
+async def _record_video_vote(
+    user_id: int,
+    message_id: int,
+    vote_type: str,
+    channel_key: str = "",
+) -> tuple[bool, str]:
+    """Records a vote (like or dislike) scoped per channel and returns (changed, message)."""
     try:
         async with aiosqlite.connect("user_states.db") as db:
             await db.execute("PRAGMA journal_mode=WAL")
-            
-            # Check existing vote
-            async with db.execute("SELECT vote_type FROM user_votes WHERE user_id = ? AND message_id = ?", (user_id, message_id)) as cur:
+            legacy = _use_legacy_ratings_table(channel_key)
+            ckey = str(channel_key)
+
+            if legacy:
+                cur = await db.execute(
+                    "SELECT vote_type FROM user_votes WHERE user_id = ? AND message_id = ?",
+                    (user_id, message_id),
+                )
+            else:
+                cur = await db.execute(
+                    "SELECT vote_type FROM channel_user_votes WHERE user_id = ? AND channel_key = ? AND message_id = ?",
+                    (user_id, ckey, message_id),
+                )
+            async with cur:
                 existing = await cur.fetchone()
-                
+
             if existing:
                 old_vote = existing[0]
                 if old_vote == vote_type:
                     return False, "You already voted this!"
-                
-                # Switch vote
-                await db.execute("UPDATE user_votes SET vote_type = ? WHERE user_id = ? AND message_id = ?", (vote_type, user_id, message_id))
-                
-                if vote_type == 'like':
-                    await db.execute("UPDATE video_ratings SET likes = likes + 1, dislikes = MAX(0, dislikes - 1) WHERE message_id = ?", (message_id,))
+
+                if legacy:
+                    await db.execute(
+                        "UPDATE user_votes SET vote_type = ? WHERE user_id = ? AND message_id = ?",
+                        (vote_type, user_id, message_id),
+                    )
+                    col_sql = (
+                        "UPDATE video_ratings SET likes = likes + 1, dislikes = MAX(0, dislikes - 1) WHERE message_id = ?"
+                        if vote_type == "like"
+                        else "UPDATE video_ratings SET dislikes = dislikes + 1, likes = MAX(0, likes - 1) WHERE message_id = ?"
+                    )
+                    await db.execute(col_sql, (message_id,))
                 else:
-                    await db.execute("UPDATE video_ratings SET dislikes = dislikes + 1, likes = MAX(0, likes - 1) WHERE message_id = ?", (message_id,))
-                
+                    await db.execute(
+                        "UPDATE channel_user_votes SET vote_type = ? WHERE user_id = ? AND channel_key = ? AND message_id = ?",
+                        (vote_type, user_id, ckey, message_id),
+                    )
+                    col_sql = (
+                        "UPDATE channel_video_ratings SET likes = likes + 1, dislikes = MAX(0, dislikes - 1) WHERE channel_key = ? AND message_id = ?"
+                        if vote_type == "like"
+                        else "UPDATE channel_video_ratings SET dislikes = dislikes + 1, likes = MAX(0, likes - 1) WHERE channel_key = ? AND message_id = ?"
+                    )
+                    await db.execute(col_sql, (ckey, message_id))
+
                 await db.commit()
                 return True, "Vote changed!"
+
+            if legacy:
+                await db.execute(
+                    "INSERT INTO user_votes (user_id, message_id, vote_type) VALUES (?, ?, ?)",
+                    (user_id, message_id, vote_type),
+                )
+                await db.execute(
+                    "INSERT OR IGNORE INTO video_ratings (message_id, likes, dislikes) VALUES (?, 0, 0)",
+                    (message_id,),
+                )
+                sql = (
+                    "UPDATE video_ratings SET likes = likes + 1 WHERE message_id = ?"
+                    if vote_type == "like"
+                    else "UPDATE video_ratings SET dislikes = dislikes + 1 WHERE message_id = ?"
+                )
+                await db.execute(sql, (message_id,))
             else:
-                # New vote
-                await db.execute("INSERT INTO user_votes (user_id, message_id, vote_type) VALUES (?, ?, ?)", (user_id, message_id, vote_type))
-                await db.execute("INSERT OR IGNORE INTO video_ratings (message_id, likes, dislikes) VALUES (?, 0, 0)", (message_id,))
-                
-                if vote_type == 'like':
-                    await db.execute("UPDATE video_ratings SET likes = likes + 1 WHERE message_id = ?", (message_id,))
-                else:
-                    await db.execute("UPDATE video_ratings SET dislikes = dislikes + 1 WHERE message_id = ?", (message_id,))
-            
-                await db.commit()
-                return True, "Vote registered!"
+                await db.execute(
+                    "INSERT INTO channel_user_votes (user_id, channel_key, message_id, vote_type) VALUES (?, ?, ?, ?)",
+                    (user_id, ckey, message_id, vote_type),
+                )
+                await db.execute(
+                    "INSERT OR IGNORE INTO channel_video_ratings (channel_key, message_id, likes, dislikes) VALUES (?, ?, 0, 0)",
+                    (ckey, message_id),
+                )
+                sql = (
+                    "UPDATE channel_video_ratings SET likes = likes + 1 WHERE channel_key = ? AND message_id = ?"
+                    if vote_type == "like"
+                    else "UPDATE channel_video_ratings SET dislikes = dislikes + 1 WHERE channel_key = ? AND message_id = ?"
+                )
+                await db.execute(sql, (ckey, message_id))
+
+            await db.commit()
+            return True, "Vote registered!"
     except Exception as e:
         print(f"⚠️ [ratings] Record error: {e}")
         return False, "Database error."
@@ -696,77 +815,78 @@ async def check_channel_membership(context: ContextTypes.DEFAULT_TYPE, user_id: 
 _REMOVE_KEYBOARD = ReplyKeyboardRemove()
 
 
-async def load_videos_from_channel(application: Application):
-    """Initialize bot - no video loading needed!"""
-    
+async def load_videos_from_channel(
+    application: Application,
+    channel_identifier: object = None,
+    slot_num: int | None = None,
+    max_message_id: int | None = None,
+):
+    """Verify bot access to its configured source channel on startup."""
+    ch_ident = channel_identifier if channel_identifier is not None else CHANNEL_IDENTIFIER
+    max_id = max_message_id if max_message_id is not None else MAX_MESSAGE_ID
+    prefix = f"[Bot #{slot_num}] " if slot_num is not None else ""
     try:
-        print(f"📡 Connecting to channel...")
-        
-        # Get channel chat
-        chat = await application.bot.get_chat(CHANNEL_IDENTIFIER)
-        print(f"✅ Connected to channel: {chat.title}")
-        print(f"📋 Channel ID: {chat.id}")
-        
-        print("\n✅ Bot ready! Videos will be sent randomly from the channel.")
-        print("💡 No pre-loading needed - instant startup!\n")
-        
-        # We don't load videos anymore - we'll generate random message IDs
-        # and try to send them. If they don't exist or aren't videos, we'll try another.
-        
+        chat = await application.bot.get_chat(ch_ident)
+        print(f"✅ {prefix}Connected to channel: {chat.title} (ID: {chat.id}, max_msg_id={max_id})")
     except Exception as e:
-        print(f"❌ Error connecting to channel: {e}")
-        print("⚠️ Make sure the bot is an admin in the channel.")
+        print(f"❌ {prefix}Error connecting to channel {ch_ident}: {e}")
+        print(f"⚠️ {prefix}Make sure the bot is an admin in channel {ch_ident}.")
 
 
-
-# Channel post handler removed - bot only uses predefined videos
-
-
-def get_random_video(user_id: int) -> int:
-    """Return a random unseen video message ID for the user.
-
-    Strategy:
-    - FAST PATH (O(1) average): if user has seen <80% of videos, just pick
-      random IDs from the pre-built list and check against in-memory sets.
-      Statistically finds an unseen video in 1-3 tries for most users.
-    - SLOW PATH (O(n) fallback): when user is near the end of the catalog,
-      compute the exact set difference and pick from remaining videos.
-    """
+def _get_user_channel_sets(user_id: int, channel_key: str = "") -> tuple[set[int], set[int]]:
+    """Return (seen_set, failed_set) for a user, isolated per channel."""
     if user_id not in user_states:
         init_user_state(user_id)
+    state = user_states[user_id]
+    if not channel_key or str(channel_key) == str(CHANNEL_IDENTIFIER):
+        return state.setdefault('seen_videos', set()), state.setdefault('failed_message_ids', set())
+    ckey = str(channel_key)
+    seen_map = state.setdefault('seen_by_channel', {})
+    failed_map = state.setdefault('failed_by_channel', {})
+    return seen_map.setdefault(ckey, set()), failed_map.setdefault(ckey, set())
 
-    user_state  = user_states[user_id]
-    seen        = user_state.get('seen_videos', set())        # already a set
-    failed      = user_state.get('failed_message_ids', set()) # already a set
-    seen_count  = len(seen)
+
+def get_random_video(
+    user_id: int,
+    channel_key: str = "",
+    min_msg_id: int | None = None,
+    max_msg_id: int | None = None,
+    all_video_ids: frozenset | None = None,
+    fast_threshold: int | None = None,
+) -> int:
+    """Return a random unseen video message ID for the user in the specified channel."""
+    seen, failed = _get_user_channel_sets(user_id, channel_key=channel_key)
+    min_id = min_msg_id if min_msg_id is not None else MIN_MESSAGE_ID
+    max_id = max_msg_id if max_msg_id is not None else MAX_MESSAGE_ID
+    if max_id < min_id:
+        max_id = min_id
+    all_ids = all_video_ids if all_video_ids is not None else _ALL_VIDEO_IDS
+    thresh = fast_threshold if fast_threshold is not None else _FAST_PATH_THRESHOLD
+    seen_count = len(seen)
 
     # ── FAST PATH: probabilistic sampling ──────────────────────────────────
-    if seen_count < _FAST_PATH_THRESHOLD:  # integer compare, no float multiply
+    if seen_count < thresh:
         for _ in range(50):
-            vid = random.randrange(MIN_MESSAGE_ID, MAX_MESSAGE_ID + 1)  # O(1)
-            if vid not in seen and vid not in failed:  # O(1) set lookup
+            vid = random.randrange(min_id, max_id + 1)
+            if vid not in seen and vid not in failed:
                 return vid
-        # Fell through 50 tries (very unlikely) — fall to slow path
 
     # ── SLOW PATH: exact set difference (only when near end of catalog) ───
-    unseen = _ALL_VIDEO_IDS - seen - failed
+    unseen = all_ids - seen - failed
     if not unseen:
-        seen.clear()                     # reset without reallocating the set
-        unseen = _ALL_VIDEO_IDS - failed
+        seen.clear()
+        unseen = all_ids - failed
         if not unseen:
             failed.clear()
-            unseen = _ALL_VIDEO_IDS
+            unseen = all_ids
 
     return random.choice(list(unseen))
 
 
-
-
-def mark_video_as_seen(user_id: int, video_id: int):
-    """Mark a video as seen. seen_videos is a set — .add() is O(1)."""
-    if user_id not in user_states:
-        init_user_state(user_id)
-    user_states[user_id]['seen_videos'].add(video_id)   # set.add: O(1), no dup check
+def mark_video_as_seen(user_id: int, video_id: int, channel_key: str = ""):
+    """Mark a video as seen. seen set is O(1)."""
+    seen, _ = _get_user_channel_sets(user_id, channel_key=channel_key)
+    seen.add(video_id)
     save_user_states(user_states, _hint_uid=user_id)
 
 
@@ -883,6 +1003,7 @@ async def send_random_video(update: Update, context: ContextTypes.DEFAULT_TYPE, 
             return
         
         tok = _get_bot_token(context)
+        ch_ident, ch_key, min_id, max_id, all_ids, fast_thresh = _get_slot_video_config(context)
         check_and_reset_daily_limit(user_id)
 
         # Try to find a valid video (try up to 10 random message IDs)
@@ -892,7 +1013,14 @@ async def send_random_video(update: Update, context: ContextTypes.DEFAULT_TYPE, 
 
         for attempt in range(max_attempts):
             try:
-                message_id = get_random_video(user_id)
+                message_id = get_random_video(
+                    user_id,
+                    channel_key=ch_key,
+                    min_msg_id=min_id,
+                    max_msg_id=max_id,
+                    all_video_ids=all_ids,
+                    fast_threshold=fast_thresh,
+                )
 
                 downloaded_count = await get_synced_download_count(user_id)
                 remaining_dl = max(0, DAILY_DOWNLOAD_LIMIT - downloaded_count)
@@ -913,7 +1041,7 @@ async def send_random_video(update: Update, context: ContextTypes.DEFAULT_TYPE, 
                     )
 
                 # Build inline keyboard (unlimited watching: rating + download if quota left + next)
-                keyboard = [await _get_video_rating_buttons(message_id)]
+                keyboard = [await _get_video_rating_buttons(message_id, channel_key=ch_key)]
                 if remaining_dl > 0:
                     keyboard.append([
                         InlineKeyboardButton(f"📥 Download ({remaining_dl} left)", callback_data=f"download_{message_id}")
@@ -924,7 +1052,7 @@ async def send_random_video(update: Update, context: ContextTypes.DEFAULT_TYPE, 
                 # ── SINGLE API CALL: video + caption + buttons in one request ──
                 video_msg = await context.bot.copy_message(
                     chat_id=chat_id,
-                    from_chat_id=CHANNEL_IDENTIFIER,
+                    from_chat_id=ch_ident,
                     message_id=message_id,
                     caption=caption_text,
                     reply_markup=reply_markup,
@@ -933,9 +1061,8 @@ async def send_random_video(update: Update, context: ContextTypes.DEFAULT_TYPE, 
 
                 # Track watch stats cleanly across fleet without blocking users
                 new_watched_count = await increment_synced_video_watch(user_id)
-                if user_id not in user_states:
-                    init_user_state(user_id)
-                user_states[user_id]['seen_videos'].add(message_id)
+                seen_set, _ = _get_user_channel_sets(user_id, channel_key=ch_key)
+                seen_set.add(message_id)
                 user_states[user_id]['hourly_count'] = new_watched_count
                 save_user_states(user_states, _hint_uid=user_id)  # single flush
 
@@ -959,7 +1086,7 @@ async def send_random_video(update: Update, context: ContextTypes.DEFAULT_TYPE, 
                 # Message ID doesn't exist or isn't a video — mark failed and retry.
                 # Guard: message_id may be None if get_random_video() itself raised.
                 if message_id is not None:
-                    failed_ids = user_states[user_id].setdefault('failed_message_ids', set())
+                    _, failed_ids = _get_user_channel_sets(user_id, channel_key=ch_key)
                     if message_id not in failed_ids:
                         failed_ids.add(message_id)
                         save_user_states(user_states, _hint_uid=user_id)
@@ -1092,7 +1219,7 @@ async def restore_button_callback(context: ContextTypes.DEFAULT_TYPE):
     original_keyboard = data['original_keyboard']
     
     try:
-        await context.bot.edit_reply_markup(
+        await context.bot.edit_message_reply_markup(
             chat_id=chat_id,
             message_id=message_id,
             reply_markup=InlineKeyboardMarkup(original_keyboard)
@@ -1300,6 +1427,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             message_id = int(query.data.split('_')[1])
             user_id = query.from_user.id
             tok = _get_bot_token(context)
+            ch_ident, ch_key, _, _, _, _ = _get_slot_video_config(context)
 
             async with _get_download_lock(user_id):
                 downloaded_count = await get_synced_download_count(user_id)
@@ -1324,7 +1452,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     )
                     try:
                         no_dl_kb = InlineKeyboardMarkup([
-                            await _get_video_rating_buttons(message_id),
+                            await _get_video_rating_buttons(message_id, channel_key=ch_key),
                             [InlineKeyboardButton("▶️ Next", callback_data='next_video')],
                         ])
                         await query.message.edit_caption(
@@ -1343,7 +1471,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 try:
                     download_msg = await context.bot.copy_message(
                         chat_id=query.message.chat_id,
-                        from_chat_id=CHANNEL_IDENTIFIER,
+                        from_chat_id=ch_ident,
                         message_id=message_id,
                         protect_content=False
                     )
@@ -1354,7 +1482,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         save_user_states(user_states, _hint_uid=user_id)
 
                     remaining_dl = max(0, DAILY_DOWNLOAD_LIMIT - new_shared_count)
-                    keyboard = [await _get_video_rating_buttons(message_id)]
+                    keyboard = [await _get_video_rating_buttons(message_id, channel_key=ch_key)]
                     if remaining_dl > 0:
                         keyboard.append([
                             InlineKeyboardButton(f"📥 Download ({remaining_dl} left)", callback_data=f"download_{message_id}")
@@ -1429,20 +1557,21 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             try:
                 message_id = int(parts[2])
                 user_id = query.from_user.id
-                
-                changed, msg = await _record_video_vote(user_id, message_id, vote_type)
-                
+                _, ch_key, _, _, _, _ = _get_slot_video_config(context)
+
+                changed, msg = await _record_video_vote(user_id, message_id, vote_type, channel_key=ch_key)
+
                 if changed:
                     # Optional: Popup toast instead of message box (show_alert=False)
                     await context.bot.answer_callback_query(callback_query_id=query.id, text=msg)
-                    
+
                     # Update the keyboard with new percentages
                     try:
                         old_markup = query.message.reply_markup.inline_keyboard
                         # old_markup is a list of rows, we just overwrite the first row.
                         new_markup = list(old_markup)
-                        new_markup[0] = await _get_video_rating_buttons(message_id)
-                        
+                        new_markup[0] = await _get_video_rating_buttons(message_id, channel_key=ch_key)
+
                         await query.message.edit_reply_markup(
                             reply_markup=InlineKeyboardMarkup(new_markup)
                         )
@@ -2212,8 +2341,12 @@ async def _start_single_bot_slot(slot, fleet_manager: BotFleetManager):
 
     await register_bot_token(slot.token, uname)
 
-    if slot.slot == 1:
-        await load_videos_from_channel(application)
+    await load_videos_from_channel(
+        application,
+        channel_identifier=slot.channel_identifier,
+        slot_num=slot.slot,
+        max_message_id=slot.max_message_id,
+    )
 
     asyncio.create_task(
         _startup_pending_deletion_cleanup(application, is_primary=(slot.slot == 1)),
@@ -2265,7 +2398,10 @@ async def _async_main():
     print("=" * 60)
     print(f"✅ FLEET ONLINE: {started}/{len(configs)} bots active & monitored")
     print(f"   Mode: Free Unlimited Watching + {DAILY_DOWNLOAD_LIMIT} Downloads/Day (resets 12:00 AM IST)")
-    print(f"   Configured Channel ID: {CHANNEL_ID}")
+    for s in fleet.slots:
+        print(
+            f"   Slot #{s.slot}: {s.display_username} | ch={s.channel_identifier} | max_msg_id={s.max_message_id}"
+        )
     print(f"   Admin Bot Alerts: @videos69Admin_Bot → UID {ADMIN_USER_ID}")
     print("=" * 60, flush=True)
 
