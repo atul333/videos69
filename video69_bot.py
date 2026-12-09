@@ -277,8 +277,11 @@ def _load_mandatory_channels_from_env_file(force: bool = False) -> None:
         MANDATORY_CHANNEL_2, MANDATORY_CHANNEL_2_LINK,
         MANDATORY_CHANNEL_3, MANDATORY_CHANNEL_3_LINK,
     )
-    if new_tuple != old_tuple and '_membership_cache' in globals():
-        _membership_cache.clear()
+    if new_tuple != old_tuple:
+        if '_membership_cache' in globals():
+            _membership_cache.clear()
+        if '_resolved_invite_links' in globals():
+            _resolved_invite_links.clear()
 
 
 _load_mandatory_channels_from_env_file(force=True)
@@ -849,18 +852,69 @@ def _evict_membership_cache(user_id: int, bot_token: str | None = None) -> None:
         _membership_cache.pop(key, None)
 
 
+_resolved_invite_links: dict[int, str] = {}
+
+
+async def _resolve_channel_invite_link(bot, channel_id: int) -> str:
+    """Resolve and cache a channel invite link via Telegram API when omitted from .env."""
+    cached = _resolved_invite_links.get(channel_id)
+    if cached:
+        return cached
+    if bot is None:
+        return ""
+
+    link = ""
+    try:
+        if hasattr(bot, "get_chat"):
+            chat = await bot.get_chat(chat_id=channel_id)
+            invite = str(getattr(chat, "invite_link", "") or "").strip()
+            uname = str(getattr(chat, "username", "") or "").strip().lstrip("@")
+            if invite:
+                link = invite
+            elif uname:
+                link = f"https://t.me/{uname}"
+    except Exception as e:
+        print(f"⚠️ Could not fetch chat info for channel {channel_id}: {e}")
+
+    if not link and hasattr(bot, "create_chat_invite_link"):
+        try:
+            created = await bot.create_chat_invite_link(chat_id=channel_id)
+            link = str(getattr(created, "invite_link", "") or "").strip()
+        except Exception as e:
+            print(f"⚠️ Could not create invite link for channel {channel_id}: {e}")
+
+    if link:
+        _resolved_invite_links[channel_id] = link
+        print(f"🔗 Auto-resolved invite link for channel {channel_id}")
+    return link
+
+
 def _build_join_keyboard(r1: bool, r2: bool, r3: bool = True) -> InlineKeyboardMarkup:
     """Build a join keyboard showing ONLY configured channels the user hasn't joined yet."""
     _load_mandatory_channels_from_env_file()
+    link1 = MANDATORY_CHANNEL_LINK or (_resolved_invite_links.get(MANDATORY_CHANNEL, "") if MANDATORY_CHANNEL is not None else "")
+    link2 = MANDATORY_CHANNEL_2_LINK or (_resolved_invite_links.get(MANDATORY_CHANNEL_2, "") if MANDATORY_CHANNEL_2 is not None else "")
+    link3 = MANDATORY_CHANNEL_3_LINK or (_resolved_invite_links.get(MANDATORY_CHANNEL_3, "") if MANDATORY_CHANNEL_3 is not None else "")
     buttons = []
-    if not r1 and MANDATORY_CHANNEL is not None and MANDATORY_CHANNEL_LINK:
-        buttons.append([InlineKeyboardButton("📢 Join Channel 1", url=MANDATORY_CHANNEL_LINK)])
-    if not r2 and MANDATORY_CHANNEL_2 is not None and MANDATORY_CHANNEL_2_LINK:
-        buttons.append([InlineKeyboardButton("📢 Join Channel 2", url=MANDATORY_CHANNEL_2_LINK)])
-    if not r3 and MANDATORY_CHANNEL_3 is not None and MANDATORY_CHANNEL_3_LINK:
-        buttons.append([InlineKeyboardButton("📢 Join Channel 3", url=MANDATORY_CHANNEL_3_LINK)])
+    if not r1 and MANDATORY_CHANNEL is not None and link1:
+        buttons.append([InlineKeyboardButton("📢 Join Channel 1", url=link1)])
+    if not r2 and MANDATORY_CHANNEL_2 is not None and link2:
+        buttons.append([InlineKeyboardButton("📢 Join Channel 2", url=link2)])
+    if not r3 and MANDATORY_CHANNEL_3 is not None and link3:
+        buttons.append([InlineKeyboardButton("📢 Join Channel 3", url=link3)])
     buttons.append([InlineKeyboardButton("🔄 I've Joined — Verify", callback_data='check_membership')])
     return InlineKeyboardMarkup(buttons)
+
+
+async def _ensure_missing_channel_links(bot, r1: bool, r2: bool, r3: bool) -> None:
+    """Resolve and cache invite links for unjoined channels whose .env link is empty."""
+    for joined, cid, explicit_link in (
+        (r1, MANDATORY_CHANNEL, MANDATORY_CHANNEL_LINK),
+        (r2, MANDATORY_CHANNEL_2, MANDATORY_CHANNEL_2_LINK),
+        (r3, MANDATORY_CHANNEL_3, MANDATORY_CHANNEL_3_LINK),
+    ):
+        if not joined and cid is not None and not explicit_link and cid not in _resolved_invite_links:
+            await _resolve_channel_invite_link(bot, cid)
 
 
 async def check_channel_membership(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> tuple[bool, bool, bool, bool]:
@@ -881,6 +935,7 @@ async def check_channel_membership(context: ContextTypes.DEFAULT_TYPE, user_id: 
     if cached is not None:
         r1, r2, r3, expires_at = cached
         if now < expires_at:
+            await _ensure_missing_channel_links(context.bot, r1, r2, r3)
             return r1 and r2 and r3, r1, r2, r3
 
     # Evict stale entries if cache grows too large
@@ -917,6 +972,7 @@ async def check_channel_membership(context: ContextTypes.DEFAULT_TYPE, user_id: 
         _check_one(MANDATORY_CHANNEL_2),
         _check_one(MANDATORY_CHANNEL_3),
     )
+    await _ensure_missing_channel_links(context.bot, r1, r2, r3)
     _membership_cache[cache_key] = (r1, r2, r3, now + MEMBERSHIP_CACHE_TTL)
     return r1 and r2 and r3, r1, r2, r3
 
