@@ -612,10 +612,28 @@ async def replacetoken_command(update: Update, context: ContextTypes.DEFAULT_TYP
 WORKING_BOTS_FILE = os.path.join(os.path.dirname(__file__), "working_bots.json")
 MSG_MAP_FILE      = os.path.join(os.path.dirname(__file__), "msg_map.json")
 
+def _get_official_channel_link() -> str:
+    """Read official/fallback channel invite link strictly from .env (empty if unset)."""
+    return (
+        os.getenv("OFFICIAL_CHANNEL_LINK", "")
+        or os.getenv("MANDATORY_CHANNEL_1_LINK", "")
+    ).strip()
+
+
+def _build_official_channel_markup(data: dict):
+    """Build official channel inline button only when a channel link is configured."""
+    channel_link = str((data or {}).get("channel_link") or _get_official_channel_link()).strip()
+    if not channel_link:
+        return None
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📢 Join Official Channel 🚀", url=channel_link)]
+    ])
+
+
 # Default template data if working_bots.json is missing
 DEFAULT_BOTS_DATA = {
     "header": "♨️ <b>Videos69 Working Bots List</b> 🤖",
-    "channel_link": "https://t.me/+4vOykznly3A3ZDQ0",
+    "channel_link": _get_official_channel_link(),
     "bots": [],
     "footer": "💡 <i>Dear users aap inme se kisi bhi bot se unlimited videos access kr sakte hai. Jo bot band ho uska report hame yahan message kr dia kijie 👍</i>",
     "seen_users": []
@@ -851,10 +869,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             extra_bottom_msg=support_help_text
         )
         data = load_bots_data()
-        channel_link = data.get("channel_link", "https://t.me/+4vOykznly3A3ZDQ0")
-        reply_markup = InlineKeyboardMarkup([
-            [InlineKeyboardButton("📢 Join Official Channel 🚀", url=channel_link)]
-        ])
+        reply_markup = _build_official_channel_markup(data)
 
         await update.message.reply_text(
             msg_text,
@@ -871,10 +886,7 @@ async def bots_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg_text = format_bots_message()
 
     data = load_bots_data()
-    channel_link = data.get("channel_link", "https://t.me/+4vOykznly3A3ZDQ0")
-    reply_markup = InlineKeyboardMarkup([
-        [InlineKeyboardButton("📢 Join Official Channel 🚀", url=channel_link)]
-    ])
+    reply_markup = _build_official_channel_markup(data)
 
     await update.message.reply_text(
         msg_text,
@@ -1224,10 +1236,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         first_name = user.first_name or "Unknown"
         data = load_bots_data()
-        channel_link = data.get("channel_link", "https://t.me/+4vOykznly3A3ZDQ0")
-        reply_markup = InlineKeyboardMarkup([
-            [InlineKeyboardButton("📢 Join Official Channel 🚀", url=channel_link)]
-        ])
+        reply_markup = _build_official_channel_markup(data)
 
         # Users with hidden username can't be replied to — skip
         if not user.username:

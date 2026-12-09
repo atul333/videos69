@@ -150,7 +150,7 @@ def _build_configs_from_map(env_map: dict[str, str]) -> list[dict]:
         else:
             ch_id = global_cid
             ch_uname = global_cuname
-            ch_ident = global_cid if global_cid is not None else (f"@{global_cuname}" if global_cuname else -1003067861005)
+            ch_ident = global_cid if global_cid is not None else (f"@{global_cuname}" if global_cuname else None)
 
         min_id = max(1, _parse_int_opt(env_map.get(f"MIN_MESSAGE_ID_{slot_num}"), global_min) or global_min)
         raw_max = env_map.get(f"MAX_MESSAGE_ID_{slot_num}", "")
@@ -1778,7 +1778,7 @@ class BotFleetManager:
         matched_cfg = next((c for c in env_cfgs if int(c["slot"]) == int(slot_num)), None)
         ch_id = channel_id if channel_id is not None else (matched_cfg.get("channel_id") if matched_cfg else _parse_int_opt(env_map.get("CHANNEL_ID")))
         ch_uname = str(matched_cfg.get("channel_username", "") if matched_cfg else env_map.get("CHANNEL_USERNAME", "")).strip().lstrip("@")
-        ch_ident = ch_id if ch_id is not None else (matched_cfg.get("channel_identifier") if matched_cfg else (f"@{ch_uname}" if ch_uname else -1003067861005))
+        ch_ident = ch_id if ch_id is not None else (matched_cfg.get("channel_identifier") if matched_cfg else (f"@{ch_uname}" if ch_uname else None))
         min_id = int(matched_cfg.get("min_message_id") or 1) if matched_cfg else max(1, _parse_int_opt(env_map.get("MIN_MESSAGE_ID"), 1) or 1)
         max_id = int(max_message_id) if max_message_id is not None else (int(matched_cfg.get("max_message_id") or 10) if matched_cfg else max(min_id, _parse_int_opt(env_map.get("MAX_MESSAGE_ID"), 10) or 10))
         clean_uname = str(new_username or "").strip().lstrip("@")

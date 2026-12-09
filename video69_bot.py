@@ -86,12 +86,23 @@ logging.getLogger("telegram").setLevel(logging.WARNING)
 logging.getLogger("apscheduler").setLevel(logging.WARNING)
 logging.getLogger("asyncio").setLevel(logging.WARNING)   # suppresses 'Using selector: EpollSelector'
 
+def _parse_env_int_opt(name: str):
+    """Parse an optional integer environment variable, returning None if unset or blank."""
+    raw = os.getenv(name, '').strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
 BOT_TOKEN = os.getenv('BOT_TOKEN')
 CHANNEL_USERNAME = os.getenv('CHANNEL_USERNAME')
-CHANNEL_ID = int(os.getenv('CHANNEL_ID', '-1003067861005'))  # Private channel ID from .env
+CHANNEL_ID = _parse_env_int_opt('CHANNEL_ID')  # Private channel ID from .env
 
 # Use channel ID for private channels, username for public channels
-CHANNEL_IDENTIFIER = CHANNEL_ID if CHANNEL_ID else f"@{CHANNEL_USERNAME}"
+CHANNEL_IDENTIFIER = CHANNEL_ID if CHANNEL_ID else (f"@{CHANNEL_USERNAME}" if CHANNEL_USERNAME else None)
 
 # Admin configuration for support system
 ADMIN_USER_ID = int(os.getenv('ADMIN_USER_ID', '7708376300'))  # Admin's Telegram user ID (https://t.me/Deep12048)
@@ -186,13 +197,13 @@ def _now_utc() -> datetime:
         _now_cache[1] = mono
     return _now_cache[0]
 
-# Mandatory channels — loaded from .env (change without touching code)
-MANDATORY_CHANNEL        = int(os.getenv('MANDATORY_CHANNEL_1_ID',   '-1003827947228'))
-MANDATORY_CHANNEL_LINK   = os.getenv('MANDATORY_CHANNEL_1_LINK', 'https://t.me/+8MA7MsUSTD0zZDMx')
-MANDATORY_CHANNEL_2      = int(os.getenv('MANDATORY_CHANNEL_2_ID',   '-1003747307292'))
-MANDATORY_CHANNEL_2_LINK = os.getenv('MANDATORY_CHANNEL_2_LINK', 'https://t.me/+twTah7XKdRUxNGVl')
-MANDATORY_CHANNEL_3      = int(os.getenv('MANDATORY_CHANNEL_3_ID',   '-1004296919279'))
-MANDATORY_CHANNEL_3_LINK = os.getenv('MANDATORY_CHANNEL_3_LINK', 'https://t.me/+1fkFc0k5oWNkMmJl')
+# Mandatory channels — loaded strictly from .env (leave unset/blank in .env to disable)
+MANDATORY_CHANNEL        = _parse_env_int_opt('MANDATORY_CHANNEL_1_ID')
+MANDATORY_CHANNEL_LINK   = os.getenv('MANDATORY_CHANNEL_1_LINK', '').strip()
+MANDATORY_CHANNEL_2      = _parse_env_int_opt('MANDATORY_CHANNEL_2_ID')
+MANDATORY_CHANNEL_2_LINK = os.getenv('MANDATORY_CHANNEL_2_LINK', '').strip()
+MANDATORY_CHANNEL_3      = _parse_env_int_opt('MANDATORY_CHANNEL_3_ID')
+MANDATORY_CHANNEL_3_LINK = os.getenv('MANDATORY_CHANNEL_3_LINK', '').strip()
 
 # ── Bot users registry (persisted in central DB premium_shared.db, 'shared_users' table) ──
 # All reads come from _users_cache (instant, no I/O).
@@ -751,13 +762,13 @@ def _evict_membership_cache(user_id: int, bot_token: str | None = None) -> None:
 
 
 def _build_join_keyboard(r1: bool, r2: bool, r3: bool = True) -> InlineKeyboardMarkup:
-    """Build a join keyboard showing ONLY the channels the user hasn't joined yet."""
+    """Build a join keyboard showing ONLY configured channels the user hasn't joined yet."""
     buttons = []
-    if not r1:
+    if not r1 and MANDATORY_CHANNEL is not None and MANDATORY_CHANNEL_LINK:
         buttons.append([InlineKeyboardButton("📢 Join Channel 1", url=MANDATORY_CHANNEL_LINK)])
-    if not r2:
+    if not r2 and MANDATORY_CHANNEL_2 is not None and MANDATORY_CHANNEL_2_LINK:
         buttons.append([InlineKeyboardButton("📢 Join Channel 2", url=MANDATORY_CHANNEL_2_LINK)])
-    if not r3:
+    if not r3 and MANDATORY_CHANNEL_3 is not None and MANDATORY_CHANNEL_3_LINK:
         buttons.append([InlineKeyboardButton("📢 Join Channel 3", url=MANDATORY_CHANNEL_3_LINK)])
     buttons.append([InlineKeyboardButton("🔄 I've Joined — Verify", callback_data='check_membership')])
     return InlineKeyboardMarkup(buttons)
@@ -789,10 +800,12 @@ async def check_channel_membership(context: ContextTypes.DEFAULT_TYPE, user_id: 
         for k in stale:
             del _membership_cache[k]
 
-    async def _check_one(channel_id: int) -> bool:
-        """Fail-CLOSED: returns False on any error.
-        Bot MUST be admin in the channel for this to work.
+    async def _check_one(channel_id) -> bool:
+        """Fail-CLOSED for configured channels; returns True if channel_id is None.
+        Bot MUST be admin in each configured channel for this to work.
         """
+        if channel_id is None:
+            return True
         try:
             member = await context.bot.get_chat_member(chat_id=channel_id, user_id=user_id)
             result = member.status not in ('left', 'kicked', 'banned')
@@ -1732,9 +1745,12 @@ async def handle_chat_member_update(update: Update, context: ContextTypes.DEFAUL
     if not chat_member:
         return
 
-    # Only care about our three mandatory channels
+    # Only care about configured mandatory channels
     chat_id = chat_member.chat.id
-    if chat_id not in (MANDATORY_CHANNEL, MANDATORY_CHANNEL_2, MANDATORY_CHANNEL_3):
+    active_mandatory = tuple(
+        cid for cid in (MANDATORY_CHANNEL, MANDATORY_CHANNEL_2, MANDATORY_CHANNEL_3) if cid is not None
+    )
+    if not active_mandatory or chat_id not in active_mandatory:
         return
 
     user_id    = chat_member.new_chat_member.user.id
@@ -1743,9 +1759,9 @@ async def handle_chat_member_update(update: Update, context: ContextTypes.DEFAUL
     # User left or was kicked — drop cache entries across all running bots immediately
     if new_status in ('left', 'kicked', 'banned'):
         _evict_membership_cache(user_id)
-        if chat_id == MANDATORY_CHANNEL:
+        if MANDATORY_CHANNEL is not None and chat_id == MANDATORY_CHANNEL:
             ch_name = "Channel 1"
-        elif chat_id == MANDATORY_CHANNEL_2:
+        elif MANDATORY_CHANNEL_2 is not None and chat_id == MANDATORY_CHANNEL_2:
             ch_name = "Channel 2"
         else:
             ch_name = "Channel 3"
