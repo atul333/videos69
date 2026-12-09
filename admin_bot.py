@@ -38,7 +38,10 @@ from premium_sync import (
     get_recent_shared_users,
 )
 
-load_dotenv()
+load_dotenv(
+    dotenv_path=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"),
+    override=True,
+)
 
 ADMIN_BOT_TOKEN = "8655582748:AAEyQ7ircQeVJGOmBxiWKDkwZDfqNAUA25g"
 ADMIN_USER_ID   = 7708376300  # @Deep12048

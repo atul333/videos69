@@ -7,7 +7,7 @@ import logging
 import time as _time
 import traceback
 from datetime import datetime, timedelta, timezone
-from dotenv import load_dotenv
+from dotenv import load_dotenv, dotenv_values
 
 # ── Force unbuffered output (essential for nohup to capture print() in real-time)
 sys.stdout.reconfigure(line_buffering=True)
@@ -56,13 +56,14 @@ from premium_sync import (
 )
 from bot_fleet import load_bot_configs, BotFleetManager
 
-# Load environment variables
-load_dotenv()
-
 # ── Logging setup ─────────────────────────────────────────────────────────────
-# Use absolute path so bot.log is ALWAYS next to the script, not the CWD.
+# Use absolute path so bot.log and .env ALWAYS resolve next to the script, not the CWD.
 _BOT_DIR = os.path.dirname(os.path.abspath(__file__))
+_ENV_FILE = os.path.join(_BOT_DIR, ".env")
 _LOG_FILE = os.path.join(_BOT_DIR, "bot.log")
+
+# Load environment variables explicitly from the workspace .env (override stale shell vars)
+load_dotenv(dotenv_path=_ENV_FILE, override=True)
 
 logging.basicConfig(
     level=logging.INFO,           # INFO level — reduces noise in nohup/bot.log
@@ -197,13 +198,100 @@ def _now_utc() -> datetime:
         _now_cache[1] = mono
     return _now_cache[0]
 
-# Mandatory channels — loaded strictly from .env (leave unset/blank in .env to disable)
-MANDATORY_CHANNEL        = _parse_env_int_opt('MANDATORY_CHANNEL_1_ID')
-MANDATORY_CHANNEL_LINK   = os.getenv('MANDATORY_CHANNEL_1_LINK', '').strip()
-MANDATORY_CHANNEL_2      = _parse_env_int_opt('MANDATORY_CHANNEL_2_ID')
-MANDATORY_CHANNEL_2_LINK = os.getenv('MANDATORY_CHANNEL_2_LINK', '').strip()
-MANDATORY_CHANNEL_3      = _parse_env_int_opt('MANDATORY_CHANNEL_3_ID')
-MANDATORY_CHANNEL_3_LINK = os.getenv('MANDATORY_CHANNEL_3_LINK', '').strip()
+# Mandatory channels — loaded strictly from .env on disk (leave unset/blank to disable)
+MANDATORY_CHANNEL = None
+MANDATORY_CHANNEL_LINK = ""
+MANDATORY_CHANNEL_2 = None
+MANDATORY_CHANNEL_2_LINK = ""
+MANDATORY_CHANNEL_3 = None
+MANDATORY_CHANNEL_3_LINK = ""
+_mandatory_env_sig = None
+_MANDATORY_ENV_KEYS = (
+    'MANDATORY_CHANNEL_1_ID', 'MANDATORY_CHANNEL_1_LINK',
+    'MANDATORY_CHANNEL_2_ID', 'MANDATORY_CHANNEL_2_LINK',
+    'MANDATORY_CHANNEL_3_ID', 'MANDATORY_CHANNEL_3_LINK',
+)
+
+
+def _parse_int_str_opt(val):
+    """Parse an optional integer string, returning None if unset or blank."""
+    raw = str(val or '').strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def _load_mandatory_channels_from_env_file(force: bool = False) -> None:
+    """Synchronize mandatory channel globals from .env on disk, clearing deleted keys."""
+    global MANDATORY_CHANNEL, MANDATORY_CHANNEL_LINK
+    global MANDATORY_CHANNEL_2, MANDATORY_CHANNEL_2_LINK
+    global MANDATORY_CHANNEL_3, MANDATORY_CHANNEL_3_LINK
+    global _mandatory_env_sig
+
+    if not os.path.isfile(_ENV_FILE):
+        if force:
+            MANDATORY_CHANNEL        = _parse_env_int_opt('MANDATORY_CHANNEL_1_ID')
+            MANDATORY_CHANNEL_LINK   = os.getenv('MANDATORY_CHANNEL_1_LINK', '').strip()
+            MANDATORY_CHANNEL_2      = _parse_env_int_opt('MANDATORY_CHANNEL_2_ID')
+            MANDATORY_CHANNEL_2_LINK = os.getenv('MANDATORY_CHANNEL_2_LINK', '').strip()
+            MANDATORY_CHANNEL_3      = _parse_env_int_opt('MANDATORY_CHANNEL_3_ID')
+            MANDATORY_CHANNEL_3_LINK = os.getenv('MANDATORY_CHANNEL_3_LINK', '').strip()
+        return
+
+    try:
+        st = os.stat(_ENV_FILE)
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return
+
+    if not force and sig == _mandatory_env_sig:
+        return
+
+    raw = dotenv_values(_ENV_FILE)
+    old_tuple = (
+        MANDATORY_CHANNEL, MANDATORY_CHANNEL_LINK,
+        MANDATORY_CHANNEL_2, MANDATORY_CHANNEL_2_LINK,
+        MANDATORY_CHANNEL_3, MANDATORY_CHANNEL_3_LINK,
+    )
+
+    MANDATORY_CHANNEL        = _parse_int_str_opt(raw.get('MANDATORY_CHANNEL_1_ID'))
+    MANDATORY_CHANNEL_LINK   = str(raw.get('MANDATORY_CHANNEL_1_LINK') or '').strip()
+    MANDATORY_CHANNEL_2      = _parse_int_str_opt(raw.get('MANDATORY_CHANNEL_2_ID'))
+    MANDATORY_CHANNEL_2_LINK = str(raw.get('MANDATORY_CHANNEL_2_LINK') or '').strip()
+    MANDATORY_CHANNEL_3      = _parse_int_str_opt(raw.get('MANDATORY_CHANNEL_3_ID'))
+    MANDATORY_CHANNEL_3_LINK = str(raw.get('MANDATORY_CHANNEL_3_LINK') or '').strip()
+
+    for key in _MANDATORY_ENV_KEYS:
+        val = raw.get(key)
+        if val is None or not str(val).strip():
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = str(val).strip()
+
+    _mandatory_env_sig = sig
+    new_tuple = (
+        MANDATORY_CHANNEL, MANDATORY_CHANNEL_LINK,
+        MANDATORY_CHANNEL_2, MANDATORY_CHANNEL_2_LINK,
+        MANDATORY_CHANNEL_3, MANDATORY_CHANNEL_3_LINK,
+    )
+    if new_tuple != old_tuple and '_membership_cache' in globals():
+        _membership_cache.clear()
+
+
+_load_mandatory_channels_from_env_file(force=True)
+_configured_mc = [
+    f"Ch{idx}={cid}"
+    for idx, cid in ((1, MANDATORY_CHANNEL), (2, MANDATORY_CHANNEL_2), (3, MANDATORY_CHANNEL_3))
+    if cid is not None
+]
+logger.info(
+    "📢 Mandatory channels loaded from %s: %s",
+    _ENV_FILE,
+    ", ".join(_configured_mc) if _configured_mc else "None (disabled)",
+)
 
 # ── Bot users registry (persisted in central DB premium_shared.db, 'shared_users' table) ──
 # All reads come from _users_cache (instant, no I/O).
@@ -763,6 +851,7 @@ def _evict_membership_cache(user_id: int, bot_token: str | None = None) -> None:
 
 def _build_join_keyboard(r1: bool, r2: bool, r3: bool = True) -> InlineKeyboardMarkup:
     """Build a join keyboard showing ONLY configured channels the user hasn't joined yet."""
+    _load_mandatory_channels_from_env_file()
     buttons = []
     if not r1 and MANDATORY_CHANNEL is not None and MANDATORY_CHANNEL_LINK:
         buttons.append([InlineKeyboardButton("📢 Join Channel 1", url=MANDATORY_CHANNEL_LINK)])
@@ -783,6 +872,7 @@ async def check_channel_membership(context: ContextTypes.DEFAULT_TYPE, user_id: 
     Without admin rights, get_chat_member will fail and return False (fail-closed).
     """
     now = _time.monotonic()
+    _load_mandatory_channels_from_env_file()
     tok = _get_bot_token(context)
     cache_key = (tok, user_id)
 
@@ -1745,6 +1835,7 @@ async def handle_chat_member_update(update: Update, context: ContextTypes.DEFAUL
     if not chat_member:
         return
 
+    _load_mandatory_channels_from_env_file()
     # Only care about configured mandatory channels
     chat_id = chat_member.chat.id
     active_mandatory = tuple(
