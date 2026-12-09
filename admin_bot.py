@@ -24,11 +24,45 @@ from bot_fleet import (
     is_fleet_process_alive,
     format_fleet_status_from_db,
 )
+from premium_sync import (
+    record_user_bot_start,
+    sync_user_action_fast,
+    get_recent_shared_users,
+)
 
 load_dotenv()
 
 ADMIN_BOT_TOKEN = "8655582748:AAEyQ7ircQeVJGOmBxiWKDkwZDfqNAUA25g"
 ADMIN_USER_ID   = 7708376300  # @Deep12048
+
+
+async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin-only: /users — show starter @usernames saved across all bots in shared DB."""
+    user = update.effective_user
+    if not user or user.id != ADMIN_USER_ID:
+        if update.message:
+            await update.message.reply_text("⛔ This command is restricted to the Admin.")
+        return
+
+    total, with_uname, rows = await get_recent_shared_users(limit=25)
+    lines = [
+        f"👥 <b>SHARED USERS DIRECTORY</b>",
+        f"📊 <b>Total Users:</b> {total} | <b>With @username:</b> {with_uname}",
+        "━━━━━━━━━━━━━━━━━━━━",
+    ]
+    if not rows:
+        lines.append("<i>No users recorded yet.</i>")
+    else:
+        for idx, r in enumerate(rows, start=1):
+            uname = r.get("username") or "(no username)"
+            fname = _html.escape(str(r.get("first_name") or ""))
+            bots = _html.escape(str(r.get("bots_list") or r.get("started_bot") or "—"))
+            lines.append(
+                f"{idx}. <code>{r['user_id']}</code> | <b>{_html.escape(uname)}</b>"
+                + (f" ({fname})" if fname else "")
+                + f" — <i>{bots}</i>"
+            )
+    await update.message.reply_text("\n".join(lines), parse_mode='HTML')
 
 
 async def fleet_status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -387,6 +421,9 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user       = update.effective_user
     user_id    = user.id
     first_name = user.first_name or "there"
+    bot_uname  = getattr(getattr(context, "bot", None), "username", None) or "videos69Admin_Bot"
+
+    await record_user_bot_start(user_id, user.username, first_name, bot_username=bot_uname)
 
     if user_id == ADMIN_USER_ID:
         await update.message.reply_text(
@@ -398,6 +435,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"3. <b>Reply</b> to any forwarded message to respond\n\n"
             f"🤖 <b>Bot Management Commands:</b>\n"
             f"📡 <code>/fleet</code> — View live status of all bot slots\n"
+            f"👥 <code>/users</code> — View saved user @usernames across all bots\n"
             f"🔑 <code>/replacetoken &lt;slot|@old&gt; &lt;token&gt;</code> — Hot-swap banned bot token live\n"
             f"➕ <code>/addbot @bot [tag]</code> — Add/update bot\n"
             f"🔄 <code>/replacebot @old @new [tag]</code> — Replace banned bot\n"
@@ -691,6 +729,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not message:
         return
 
+    bot_uname = getattr(getattr(context, "bot", None), "username", None) or "videos69Admin_Bot"
+    sync_user_action_fast(user_id, user.username, user.first_name or "", bot_username=bot_uname)
+
     # Determine message type
     is_photo = bool(message.photo)
     is_text  = bool(message.text)
@@ -882,6 +923,7 @@ def main():
         application.add_handler(CommandHandler("start", start_command))
         application.add_handler(CommandHandler("fleet", fleet_status_command))
         application.add_handler(CommandHandler("botstatus", fleet_status_command))
+        application.add_handler(CommandHandler("users", users_command))
         application.add_handler(CommandHandler("replacetoken", replacetoken_command))
         application.add_handler(CommandHandler("bots", bots_command))
         application.add_handler(CommandHandler("botlist", bots_command))

@@ -41,6 +41,9 @@ import asyncio
 import aiosqlite
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Tuple, Any
+from dotenv import load_dotenv
+
+load_dotenv()
 
 # ── Config ────────────────────────────────────────────────────────────────────
 # ALL bots on the same server must use this exact path.
@@ -52,7 +55,7 @@ def _get_shared_db_path() -> str:
             return path
     if os.path.exists("/home/ubuntu"):
         return "/home/ubuntu/premium_shared.db"
-    return os.path.join(os.getcwd(), "premium_shared.db")
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "premium_shared.db")
 
 SHARED_DB_PATH = _get_shared_db_path()
 
@@ -79,6 +82,7 @@ _prem_cache: Dict[Any, Tuple[Optional[datetime], float]] = {}
 # Shared users cache: { user_id: username } (None if no username set)
 # Preloaded on startup. Fast in-memory lookup ensures 0 DB I/O for returning users.
 _synced_usernames: Dict[int, Optional[str]] = {}
+_synced_bot_starts: set[Tuple[int, str]] = set()
 
 _write_lock = asyncio.Lock()
 _db_ready = False
@@ -137,12 +141,26 @@ CREATE TABLE IF NOT EXISTS shared_users (
     user_id     INTEGER PRIMARY KEY,
     first_name  TEXT NOT NULL DEFAULT '',
     username    TEXT,
+    started_bot TEXT NOT NULL DEFAULT '',
     joined_date TEXT NOT NULL DEFAULT (datetime('now')),
     last_seen   TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_shared_users_username
     ON shared_users(username)
+    WHERE username IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS bot_user_starts (
+    user_id          INTEGER NOT NULL,
+    bot_username     TEXT NOT NULL DEFAULT '',
+    username         TEXT,
+    first_name       TEXT NOT NULL DEFAULT '',
+    first_started_at TEXT NOT NULL DEFAULT (datetime('now')),
+    last_seen_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (user_id, bot_username)
+);
+CREATE INDEX IF NOT EXISTS idx_bus_username
+    ON bot_user_starts(username)
     WHERE username IS NOT NULL;
 """
 
@@ -173,8 +191,9 @@ def _today_ist() -> str:
 
 async def _open_db() -> aiosqlite.Connection:
     """Open the shared DB with WAL mode enabled."""
-    db = await aiosqlite.connect(SHARED_DB_PATH)
+    db = await aiosqlite.connect(SHARED_DB_PATH, timeout=15.0)
     await db.execute("PRAGMA journal_mode=WAL")
+    await db.execute("PRAGMA busy_timeout=10000")
     await db.execute("PRAGMA synchronous=NORMAL")
     return db
 
@@ -205,6 +224,7 @@ async def init_premium_sync():
         # Migrate shared_users columns if missing
         for col_def in (
             "first_name TEXT NOT NULL DEFAULT ''",
+            "started_bot TEXT NOT NULL DEFAULT ''",
             "joined_date TEXT NOT NULL DEFAULT (datetime('now'))",
             "last_seen TEXT NOT NULL DEFAULT (datetime('now'))",
             "updated_at TEXT NOT NULL DEFAULT (datetime('now'))"
@@ -214,11 +234,15 @@ async def init_premium_sync():
             except Exception:
                 pass
 
-        # Preload known usernames into memory so returning users cause ZERO DB I/O
+        # Preload known usernames & per-bot start pairs into memory so returning users cause ZERO DB I/O
         try:
             async with db.execute("SELECT user_id, username FROM shared_users") as cur:
                 async for row in cur:
                     _synced_usernames[row[0]] = row[1]
+            async with db.execute("SELECT user_id, bot_username FROM bot_user_starts") as cur:
+                async for row in cur:
+                    if row[1]:
+                        _synced_bot_starts.add((row[0], str(row[1])))
             print(f"👥 [SharedSync] Preloaded {len(_synced_usernames)} usernames from central DB")
         except Exception as e:
             print(f"⚠️ [SharedSync] Could not preload usernames: {e}")
@@ -811,56 +835,150 @@ async def reset_expiry_notification(user_id: int, bot_token: Optional[str] = Non
 #  CENTRAL USERS / USERNAME SYNC (ZERO LOAD)
 # ══════════════════════════════════════════════════════════════════════════════
 
-async def _write_user_to_shared_db(user_id: int, username: Optional[str], first_name: Optional[str]):
-    """Background write to central DB under write lock."""
+def _format_username(raw_username: Optional[str]) -> Optional[str]:
+    clean = str(raw_username or "").strip().lstrip("@")
+    return f"@{clean}" if clean else None
+
+
+def _format_bot_username(bot_username: Optional[str]) -> str:
+    clean = str(bot_username or "").strip().lstrip("@")
+    return f"@{clean}" if clean else ""
+
+
+async def _write_user_to_shared_db(
+    user_id: int,
+    username: Optional[str],
+    first_name: Optional[str],
+    bot_username: str = "",
+):
+    """Write user & starter bot into central shared_users + bot_user_starts under write lock."""
     if not _db_ready:
         return
     now_iso = _ser(_now_utc())
+    bot_clean = _format_bot_username(bot_username)
     async with _write_lock:
         try:
             db = await _open_db()
             await db.execute("""
-                INSERT INTO shared_users (user_id, username, first_name, joined_date, last_seen, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO shared_users (user_id, username, first_name, started_bot, joined_date, last_seen, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET
-                    username   = excluded.username,
-                    first_name = excluded.first_name,
-                    last_seen  = excluded.last_seen,
-                    updated_at = excluded.updated_at
-            """, (user_id, username, first_name or "", now_iso, now_iso, now_iso))
+                    username    = COALESCE(excluded.username, shared_users.username),
+                    first_name  = excluded.first_name,
+                    started_bot = CASE
+                        WHEN excluded.started_bot != '' THEN excluded.started_bot
+                        ELSE shared_users.started_bot
+                    END,
+                    last_seen   = excluded.last_seen,
+                    updated_at  = excluded.updated_at
+            """, (user_id, username, first_name or "", bot_clean, now_iso, now_iso, now_iso))
+
+            if bot_clean:
+                await db.execute("""
+                    INSERT INTO bot_user_starts
+                        (user_id, bot_username, username, first_name, first_started_at, last_seen_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(user_id, bot_username) DO UPDATE SET
+                        username     = COALESCE(excluded.username, bot_user_starts.username),
+                        first_name   = excluded.first_name,
+                        last_seen_at = excluded.last_seen_at
+                """, (user_id, bot_clean, username, first_name or "", now_iso, now_iso))
+
             await db.commit()
             await db.close()
         except Exception as e:
             print(f"⚠️ [SharedSync] error saving username uid={user_id}: {e}")
 
 
-def sync_user_action_fast(user_id: int, raw_username: Optional[str], first_name: Optional[str] = "") -> None:
+async def record_user_bot_start(
+    user_id: int,
+    raw_username: Optional[str],
+    first_name: Optional[str] = "",
+    bot_username: Optional[str] = "",
+) -> None:
+    """Persist a user who ran /start on ANY bot immediately into central DB."""
+    if not user_id:
+        return
+    if not _db_ready:
+        await init_premium_sync()
+    username = _format_username(raw_username)
+    bot_clean = _format_bot_username(bot_username)
+    _synced_usernames[user_id] = username
+    if bot_clean:
+        _synced_bot_starts.add((user_id, bot_clean))
+    await _write_user_to_shared_db(user_id, username, first_name or "", bot_username=bot_clean)
+
+
+def sync_user_action_fast(
+    user_id: int,
+    raw_username: Optional[str],
+    first_name: Optional[str] = "",
+    bot_username: Optional[str] = "",
+) -> None:
     """
     Record user action and update username in the central DB.
     ZERO-LOAD ARCHITECTURE:
-      - If user is already in memory with the same username -> returns immediately (0ms, 0 DB I/O).
-      - If user is new or username changed -> updates memory cache immediately and fires an
-        asyncio background task to write to the central DB without blocking execution.
+      - If user is already in memory with the same username and started bot -> returns in 0ms.
+      - Otherwise updates memory cache immediately and writes asynchronously in background.
     """
     if not user_id:
         return
 
-    # Clean username: e.g. '@name' or None if not set
-    username = f"@{raw_username.lstrip('@')}" if raw_username else None
+    username = _format_username(raw_username)
+    bot_clean = _format_bot_username(bot_username)
 
-    # In-memory check: if already stored and username matches, DO NOTHING!
-    if user_id in _synced_usernames and _synced_usernames[user_id] == username:
+    if (
+        user_id in _synced_usernames
+        and _synced_usernames[user_id] == username
+        and (not bot_clean or (user_id, bot_clean) in _synced_bot_starts)
+    ):
         return
 
-    # Update in-memory cache immediately
     _synced_usernames[user_id] = username
+    if bot_clean:
+        _synced_bot_starts.add((user_id, bot_clean))
 
-    # Fire background task (non-blocking, zero load on caller)
     try:
         loop = asyncio.get_running_loop()
-        loop.create_task(_write_user_to_shared_db(user_id, username, first_name or ""))
+        loop.create_task(_write_user_to_shared_db(user_id, username, first_name or "", bot_username=bot_clean))
     except RuntimeError:
         pass
+
+
+async def get_recent_shared_users(limit: int = 25) -> tuple[int, int, list[dict]]:
+    """Return (total_users, users_with_username, recent_users_with_bots) from central DB."""
+    if not _db_ready:
+        await init_premium_sync()
+    if not _db_ready:
+        return 0, 0, []
+    try:
+        db = await _open_db()
+        db.row_factory = aiosqlite.Row
+        async with db.execute("SELECT COUNT(*) FROM shared_users") as cur:
+            total = int((await cur.fetchone())[0] or 0)
+        async with db.execute(
+            "SELECT COUNT(*) FROM shared_users WHERE username IS NOT NULL AND username != ''"
+        ) as cur:
+            with_uname = int((await cur.fetchone())[0] or 0)
+
+        async with db.execute(
+            """
+            SELECT u.user_id, u.username, u.first_name, u.started_bot, u.last_seen,
+                   GROUP_CONCAT(b.bot_username, ', ') AS bots_list
+            FROM shared_users u
+            LEFT JOIN bot_user_starts b ON b.user_id = u.user_id
+            GROUP BY u.user_id
+            ORDER BY u.last_seen DESC
+            LIMIT ?
+            """,
+            (int(limit),),
+        ) as cur:
+            rows = [dict(r) for r in await cur.fetchall()]
+        await db.close()
+        return total, with_uname, rows
+    except Exception as e:
+        print(f"⚠️ [SharedSync] get_recent_shared_users error: {e}")
+        return 0, 0, []
 
 
 async def sync_existing_users_batch(users_list: list) -> None:
@@ -877,7 +995,7 @@ async def sync_existing_users_batch(users_list: list) -> None:
         if not uid:
             continue
         raw_uname = u.get("username") if isinstance(u, dict) else getattr(u, "username", None)
-        uname = f"@{raw_uname.lstrip('@')}" if raw_uname else None
+        uname = _format_username(raw_uname)
         fname = u.get("first_name", "") if isinstance(u, dict) else getattr(u, "first_name", "")
         if uid not in _synced_usernames or _synced_usernames[uid] != uname:
             _synced_usernames[uid] = uname
@@ -917,7 +1035,7 @@ async def load_all_shared_users() -> dict[int, dict]:
             async for row in cur:
                 uid = row["user_id"]
                 fname = row["first_name"] if "first_name" in row.keys() else ""
-                uname = row["username"]
+                uname = _format_username(row["username"])
                 jdate = row["joined_date"] if "joined_date" in row.keys() else now_iso
                 lseen = row["last_seen"] if "last_seen" in row.keys() else now_iso
                 users[uid] = {
@@ -945,7 +1063,8 @@ async def flush_shared_users_batch(users_list: list) -> None:
         if not uid:
             continue
         fname = u.get("first_name", "") if isinstance(u, dict) else getattr(u, "first_name", "")
-        uname = u.get("username") if isinstance(u, dict) else getattr(u, "username", None)
+        raw_uname = u.get("username") if isinstance(u, dict) else getattr(u, "username", None)
+        uname = _format_username(raw_uname)
         jdate = u.get("joined_date", now_iso) if isinstance(u, dict) else getattr(u, "joined_date", now_iso)
         lseen = u.get("last_seen", now_iso) if isinstance(u, dict) else getattr(u, "last_seen", now_iso)
         to_save.append((uid, uname, fname, jdate, lseen, now_iso))
@@ -962,7 +1081,7 @@ async def flush_shared_users_batch(users_list: list) -> None:
                     (user_id, username, first_name, joined_date, last_seen, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET
-                    username   = excluded.username,
+                    username   = COALESCE(excluded.username, shared_users.username),
                     first_name = excluded.first_name,
                     last_seen  = excluded.last_seen,
                     updated_at = excluded.updated_at

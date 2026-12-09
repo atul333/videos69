@@ -47,6 +47,7 @@ from premium_sync import (
     # Bot tokens sync
     register_bot_token,
     # Central users sync (zero-load username tracking in premium_shared.db)
+    record_user_bot_start,
     sync_user_action_fast,
     sync_existing_users_batch,
     load_all_shared_users,
@@ -669,20 +670,26 @@ async def track_user_action_handler(update: Update, context: ContextTypes.DEFAUL
     """Zero-load tracker: records user action and updates username in central DB without blocking."""
     user = update.effective_user
     if user and not user.is_bot:
-        sync_user_action_fast(user.id, user.username, user.first_name)
+        sync_user_action_fast(
+            user.id,
+            user.username,
+            user.first_name,
+            bot_username=_get_bot_username(context),
+        )
 
 
-def add_user_to_file(user_id: int, first_name: str, username=None) -> bool:
+def add_user_to_file(user_id: int, first_name: str, username=None, bot_username: str | None = None) -> bool:
     """Add or update a user in cache + mark dirty for the flush loop.
     Returns instantly — no I/O, no task creation.
     """
-    sync_user_action_fast(user_id, username, first_name)
+    formatted_uname = f"@{str(username).strip().lstrip('@')}" if username and str(username).strip() else None
+    sync_user_action_fast(user_id, formatted_uname, first_name, bot_username=bot_username or "")
     if user_id in _users_cache:
         u = _users_cache[user_id]
         # Only dirty-mark when something actually changed (avoids pointless writes)
-        if u["first_name"] != first_name or u.get("username") != username:
+        if u["first_name"] != first_name or u.get("username") != formatted_uname:
             u["first_name"] = first_name
-            u["username"]   = username
+            u["username"]   = formatted_uname
             u["last_seen"]  = _now_utc().isoformat()  # reuse cached now
             _users_dirty.add(user_id)
         return False  # Existing user — no task needed
@@ -692,7 +699,7 @@ def add_user_to_file(user_id: int, first_name: str, username=None) -> bool:
     _users_cache[user_id] = {
         "user_id":     user_id,
         "first_name":  first_name,
-        "username":    username,
+        "username":    formatted_uname,
         "joined_date": now_iso,
         "last_seen":   now_iso,
     }
@@ -1121,9 +1128,11 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = user.id
     first_name = user.first_name or "there"
     username = user.username
-    
-    # Save user to file (persistent storage)
-    add_user_to_file(user_id, first_name, username)
+    bot_uname = _get_bot_username(context)
+
+    # Save user & starter username in cache + shared DB immediately
+    add_user_to_file(user_id, first_name, username, bot_username=bot_uname)
+    await record_user_bot_start(user_id, username, first_name, bot_username=bot_uname)
 
     # Check if user is a member of the mandatory channels
     all_joined, r1, r2, r3 = await check_channel_membership(context, user_id)
@@ -1656,6 +1665,7 @@ async def _init_shared_runtime():
     """Initialize shared SQLite DBs, caches, and background flush loops once."""
     await init_db()
     start_flush_loop()
+    await init_premium_sync()
 
     async with aiosqlite.connect("user_states.db") as db:
         await db.execute("PRAGMA journal_mode=WAL")
@@ -1663,7 +1673,6 @@ async def _init_shared_runtime():
         await _init_ratings_table(db)
         await _sync_local_and_central_users(db)
 
-    await init_premium_sync()
     await _load_users_from_db()
 
     if not _users_cache and os.path.exists(OLD_USERS_JSON):
