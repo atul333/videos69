@@ -4,9 +4,10 @@ import copy
 import html as _html
 import asyncio
 from dotenv import load_dotenv
+import re as _re
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
-    Application, CommandHandler, MessageHandler,
+    Application, CommandHandler, CallbackQueryHandler, MessageHandler,
     filters, ContextTypes
 )
 from telegram.request import HTTPXRequest
@@ -19,10 +20,17 @@ from bot_fleet import (
     validate_bot_token,
     resolve_target_slot,
     update_env_bot_token,
+    add_env_bot_slot,
+    remove_env_bot_slot,
     upsert_bot_in_working_list,
+    remove_bot_from_working_list,
     enqueue_replace_token_command,
+    enqueue_add_bot_command,
+    enqueue_remove_bot_command,
+    delete_fleet_status_slot,
     is_fleet_process_alive,
     format_fleet_status_from_db,
+    _merged_fleet_view,
 )
 from premium_sync import (
     record_user_bot_start,
@@ -76,6 +84,389 @@ async def fleet_status_command(update: Update, context: ContextTypes.DEFAULT_TYP
     db_path = _get_shared_db_path(DEFAULT_ENV_FILE)
     text_html = await format_fleet_status_from_db(db_path, env_path=DEFAULT_ENV_FILE)
     await update.message.reply_text(text_html, parse_mode='HTML')
+
+
+def _managebots_menu_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("📊 Check Status", callback_data="bm_refresh"),
+            InlineKeyboardButton("➕ Add Bot", callback_data="bm_add"),
+        ],
+        [
+            InlineKeyboardButton("➖ Remove Bot", callback_data="bm_rem_menu"),
+            InlineKeyboardButton("🔑 Replace Token", callback_data="bm_rep_help"),
+        ],
+    ])
+
+
+async def _execute_add_bot(raw_args_text: str, user_id: int) -> str:
+    """Validate token, add bot to .env + working_bots.json, and queue live start."""
+    env_path = DEFAULT_ENV_FILE
+    db_path = _get_shared_db_path(env_path)
+    wb_path = WORKING_BOTS_FILE
+
+    parts = [p.strip() for p in str(raw_args_text or "").strip().split() if p.strip()]
+    if not parts:
+        return (
+            "⚠️ <b>Missing Bot Token</b>\n\n"
+            "Send: <code>&lt;BOT_TOKEN&gt; [CHANNEL_ID] [MAX_MESSAGE_ID] [EMOJI]</code>"
+        )
+
+    explicit_slot = None
+    slot_m = _re.fullmatch(r"(?:slot=?#?|#)(\d+)", parts[0], flags=_re.IGNORECASE)
+    if slot_m and len(parts) >= 2:
+        explicit_slot = int(slot_m.group(1))
+        parts = parts[1:]
+
+    new_token = _norm_token(parts[0])
+    channel_id = None
+    max_message_id = None
+    tag_parts = []
+
+    for item in parts[1:]:
+        if channel_id is None and item.lstrip("-").isdigit() and (item.startswith("-100") or len(item) >= 6):
+            channel_id = int(item)
+        elif max_message_id is None and item.isdigit() and int(item) >= 1:
+            max_message_id = int(item)
+        else:
+            tag_parts.append(item)
+
+    custom_tag = " ".join(tag_parts).strip()
+
+    ok, bot_info, err_msg = await validate_bot_token(new_token)
+    if not ok or not bot_info:
+        return (
+            f"❌ <b>Token Validation Failed</b>\n\n{_html.escape(err_msg)}\n\n"
+            "No changes were made to <code>.env</code> or <code>working_bots.json</code>."
+        )
+
+    new_username = str(bot_info.get("username") or "").strip().lstrip("@")
+    bot_id = bot_info.get("id", "")
+
+    env_ok, assigned_slot, env_note = add_env_bot_slot(
+        token=new_token,
+        new_username=new_username,
+        channel_id=channel_id,
+        max_message_id=max_message_id,
+        target_slot=explicit_slot,
+        env_path=env_path,
+    )
+    if not env_ok:
+        return f"❌ <b>Could Not Add Bot</b>\n\n{_html.escape(env_note)}"
+
+    wb_action, wb_tag = upsert_bot_in_working_list(
+        new_username=new_username,
+        tag=custom_tag,
+        working_bots_path=wb_path,
+        default_data=DEFAULT_BOTS_DATA,
+        emojis_pool=UNIQUE_BOT_EMOJIS,
+    )
+
+    try:
+        cmd_id = await enqueue_add_bot_command(
+            db_path=db_path,
+            slot=assigned_slot,
+            new_token=new_token,
+            new_username=new_username,
+            channel_id=channel_id,
+            max_message_id=max_message_id,
+            requested_by=user_id,
+        )
+        fleet_alive = await is_fleet_process_alive(db_path)
+        live_line = (
+            f"🚀 <b>Live Start:</b> Queued (#{cmd_id}) — bot starts in ~3s without restarting others."
+            if fleet_alive
+            else f"⏸️ <b>Live Start:</b> Queued (#{cmd_id}) — <i>fleet script offline; bot will run on next start.</i>"
+        )
+    except Exception as exc:
+        live_line = f"⚠️ <b>Queue Warning:</b> Saved in .env, but DB queue failed ({_html.escape(str(exc)[:120])})."
+
+    new_disp = f"@{new_username}" if new_username else "(no username)"
+    ch_disp = str(channel_id) if channel_id is not None else "default (.env CHANNEL_ID)"
+    max_disp = str(max_message_id) if max_message_id is not None else "default (.env MAX_MESSAGE_ID)"
+
+    return (
+        "✅ <b>BOT ADDED TO FLEET</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"🤖 <b>Bot Slot:</b> #{assigned_slot}\n"
+        f"🆕 <b>Bot:</b> {_html.escape(new_disp)} (ID: <code>{_html.escape(str(bot_id))}</code>)\n"
+        f"🔑 <b>Token:</b> <code>{_html.escape(mask_token(new_token))}</code>\n"
+        f"📡 <b>Channel ID:</b> <code>{_html.escape(ch_disp)}</code>\n"
+        f"🎞️ <b>Max Msg ID:</b> <code>{_html.escape(max_disp)}</code>\n"
+        f"⚙️ <b>.env:</b> {_html.escape(env_note)}\n"
+        f"📋 <b>working_bots.json:</b> {_html.escape(wb_action)} ({_html.escape(wb_tag or '—')})\n"
+        f"{live_line}"
+    )
+
+
+async def _execute_remove_bot(target_arg: str, user_id: int) -> tuple[bool, str]:
+    """Remove bot from .env + working_bots.json and queue live stop in fleet."""
+    env_path = DEFAULT_ENV_FILE
+    db_path = _get_shared_db_path(env_path)
+    wb_path = WORKING_BOTS_FILE
+
+    slot_info, merged, resolve_err = await resolve_target_slot(target_arg, db_path=db_path, env_path=env_path)
+    if not slot_info:
+        return False, f"❌ {_html.escape(resolve_err)}"
+
+    slot_num = int(slot_info["slot"])
+    old_token = str(slot_info.get("token") or "")
+    old_username = str(slot_info.get("username") or "").strip().lstrip("@")
+
+    env_ok, env_note = remove_env_bot_slot(
+        target_slot=slot_num,
+        old_token=old_token,
+        env_path=env_path,
+    )
+    if not env_ok:
+        return False, f"❌ Failed updating <code>.env</code>: {_html.escape(env_note)}"
+
+    removed_wb = remove_bot_from_working_list([old_username], working_bots_path=wb_path) if old_username else []
+
+    try:
+        cmd_id = await enqueue_remove_bot_command(
+            db_path=db_path,
+            slot=slot_num,
+            old_token=old_token,
+            old_username=old_username,
+            requested_by=user_id,
+        )
+        fleet_alive = await is_fleet_process_alive(db_path)
+        if not fleet_alive:
+            await delete_fleet_status_slot(db_path, slot_num)
+        stop_line = (
+            f"🛑 <b>Live Stop:</b> Queued (#{cmd_id}) — stopping Slot #{slot_num} in ~3s without restarting others."
+            if fleet_alive
+            else f"⏹️ <b>Offline Cleanup:</b> Cleared from <code>.env</code> &amp; <code>fleet_status</code>."
+        )
+    except Exception as exc:
+        stop_line = f"⚠️ <b>Queue Warning:</b> Cleared from .env, but DB queue failed ({_html.escape(str(exc)[:120])})."
+
+    old_disp = f"@{old_username}" if old_username else f"Slot #{slot_num}"
+    wb_line = f"Removed {', '.join(removed_wb)}" if removed_wb else "Not in working_bots.json"
+    return True, (
+        "🗑️ <b>BOT REMOVED FROM FLEET</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"🤖 <b>Bot Slot:</b> #{slot_num}\n"
+        f"🔖 <b>Bot:</b> {_html.escape(old_disp)}\n"
+        f"⚙️ <b>.env:</b> {_html.escape(env_note)}\n"
+        f"📋 <b>working_bots.json:</b> {_html.escape(wb_line)}\n"
+        f"{stop_line}"
+    )
+
+
+async def _build_remove_menu_markup(db_path: str, env_path: str) -> InlineKeyboardMarkup:
+    merged = await _merged_fleet_view(db_path, env_path=env_path)
+    rows = []
+    for r in merged:
+        uname = f"@{r['username']}" if r["username"] else "(unknown)"
+        status = str(r.get("status") or "").upper()
+        rows.append([
+            InlineKeyboardButton(
+                f"🗑️ #{r['slot']} {uname} ({status})",
+                callback_data=f"bm_rem_ask:{r['slot']}",
+            )
+        ])
+    rows.append([InlineKeyboardButton("⬅️ Back to Status", callback_data="bm_refresh")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def managebots_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Unified Admin command (/managebots) to check bot status, add bots, and remove bots."""
+    user = update.effective_user
+    if not user or user.id != ADMIN_USER_ID:
+        if update.message:
+            await update.message.reply_text("⛔ This command is restricted to the Admin.")
+        return
+
+    pending_map = context.bot_data.setdefault("managebots_pending", {})
+    pending_map.pop(user.id, None)
+
+    env_path = DEFAULT_ENV_FILE
+    db_path = _get_shared_db_path(env_path)
+    args = list(context.args or [])
+
+    if not args or args[0].lower() in ("status", "check", "list", "info"):
+        text_html = await format_fleet_status_from_db(db_path, env_path=env_path)
+        await update.message.reply_text(
+            text_html,
+            parse_mode='HTML',
+            reply_markup=_managebots_menu_markup(),
+        )
+        return
+
+    sub = args[0].lower()
+    if sub == "add":
+        if len(args) < 2:
+            await update.message.reply_text(
+                "➕ <b>Add Bot Usage:</b>\n"
+                "<code>/managebots add &lt;BOT_TOKEN&gt; [CHANNEL_ID] [MAX_MESSAGE_ID] [EMOJI]</code>\n\n"
+                "<b>Example:</b>\n"
+                "<code>/managebots add 8123456789:AAF... -1001234567890 5000 🔥</code>",
+                parse_mode='HTML',
+                reply_markup=_managebots_menu_markup(),
+            )
+            return
+        res_html = await _execute_add_bot(" ".join(args[1:]), user.id)
+        await update.message.reply_text(res_html, parse_mode='HTML', reply_markup=_managebots_menu_markup())
+        return
+
+    if sub in ("remove", "del", "delete", "rm"):
+        if len(args) < 2:
+            markup = await _build_remove_menu_markup(db_path, env_path)
+            await update.message.reply_text(
+                "🗑️ <b>Select a bot to remove:</b>\n\n"
+                "<i>Or run:</i> <code>/managebots remove &lt;slot|@bot&gt;</code>",
+                parse_mode='HTML',
+                reply_markup=markup,
+            )
+            return
+        _, res_html = await _execute_remove_bot(args[1], user.id)
+        await update.message.reply_text(res_html, parse_mode='HTML', reply_markup=_managebots_menu_markup())
+        return
+
+    await update.message.reply_text(
+        "🎛️ <b>BOT MANAGER COMMAND</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "• <code>/managebots</code> — Interactive Status + Add + Remove\n"
+        "• <code>/managebots status</code> — Check all bots\n"
+        "• <code>/managebots add &lt;token&gt; [channel_id] [max_msg_id] [emoji]</code>\n"
+        "• <code>/managebots remove &lt;slot|@bot&gt;</code>",
+        parse_mode='HTML',
+        reply_markup=_managebots_menu_markup(),
+    )
+
+
+async def managebots_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle interactive inline button clicks for /managebots."""
+    query = update.callback_query
+    if not query:
+        return
+    user = query.from_user
+    if not user or user.id != ADMIN_USER_ID:
+        await query.answer("⛔ Not authorized.", show_alert=True)
+        return
+
+    data = query.data or ""
+    env_path = DEFAULT_ENV_FILE
+    db_path = _get_shared_db_path(env_path)
+    pending_map = context.bot_data.setdefault("managebots_pending", {})
+
+    if data == "bm_refresh":
+        pending_map.pop(user.id, None)
+        await query.answer("🔄 Status refreshed")
+        text_html = await format_fleet_status_from_db(db_path, env_path=env_path)
+        try:
+            await query.message.edit_text(
+                text_html,
+                parse_mode='HTML',
+                reply_markup=_managebots_menu_markup(),
+            )
+        except Exception as e:
+            if "Message is not modified" not in str(e):
+                await context.bot.send_message(
+                    chat_id=query.message.chat_id,
+                    text=text_html,
+                    parse_mode='HTML',
+                    reply_markup=_managebots_menu_markup(),
+                )
+        return
+
+    if data == "bm_add":
+        pending_map[user.id] = {"action": "add_bot"}
+        await query.answer()
+        await query.message.edit_text(
+            "➕ <b>ADD A NEW BOT LIVE</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "Send the bot details in <b>one message</b>:\n"
+            "<code>&lt;BOT_TOKEN&gt; [CHANNEL_ID] [MAX_MESSAGE_ID] [EMOJI]</code>\n\n"
+            "<b>With separate channel:</b>\n"
+            "<code>8123456789:AAF... -1001234567890 5000 🔥</code>\n\n"
+            "<b>Token only (uses default channel):</b>\n"
+            "<code>8123456789:AAF...</code>\n\n"
+            "Send /cancel or tap Cancel below to abort.",
+            parse_mode='HTML',
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="bm_refresh")]]),
+        )
+        return
+
+    if data == "bm_rem_menu":
+        pending_map.pop(user.id, None)
+        await query.answer()
+        markup = await _build_remove_menu_markup(db_path, env_path)
+        await query.message.edit_text(
+            "🗑️ <b>REMOVE A BOT</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "Tap the bot slot you want to stop and remove from <code>.env</code> + <code>working_bots.json</code>:",
+            parse_mode='HTML',
+            reply_markup=markup,
+        )
+        return
+
+    if data.startswith("bm_rem_ask:"):
+        slot_arg = data.split(":", 1)[1]
+        await query.answer()
+        slot_info, _, err_msg = await resolve_target_slot(slot_arg, db_path=db_path, env_path=env_path)
+        if not slot_info:
+            await query.message.edit_text(
+                f"❌ {_html.escape(err_msg)}",
+                parse_mode='HTML',
+                reply_markup=_managebots_menu_markup(),
+            )
+            return
+        uname = f"@{slot_info['username']}" if slot_info.get("username") else "(unknown)"
+        confirm_kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(f"✅ Yes, Remove #{slot_info['slot']}", callback_data=f"bm_rem_go:{slot_info['slot']}"),
+                InlineKeyboardButton("❌ Cancel", callback_data="bm_refresh"),
+            ]
+        ])
+        await query.message.edit_text(
+            "⚠️ <b>CONFIRM BOT REMOVAL</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"Stop &amp; remove <b>Slot #{slot_info['slot']}</b> ({_html.escape(uname)})?\n\n"
+            "Other running bots will NOT be restarted.",
+            parse_mode='HTML',
+            reply_markup=confirm_kb,
+        )
+        return
+
+    if data.startswith("bm_rem_go:"):
+        slot_arg = data.split(":", 1)[1]
+        await query.answer("Removing bot…")
+        _, res_html = await _execute_remove_bot(slot_arg, user.id)
+        await query.message.edit_text(
+            res_html,
+            parse_mode='HTML',
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Bot Manager", callback_data="bm_refresh")]]),
+        )
+        return
+
+    if data == "bm_rep_help":
+        await query.answer()
+        await query.message.edit_text(
+            "🔑 <b>REPLACE BANNED BOT TOKEN</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "Use:\n"
+            "<code>/replacetoken &lt;slot|@old_bot&gt; &lt;new_token&gt; [emoji]</code>\n\n"
+            "<b>Example:</b>\n"
+            "<code>/replacetoken 4 8123456789:AAF...</code>",
+            parse_mode='HTML',
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to Bot Manager", callback_data="bm_refresh")]]),
+        )
+        return
+
+
+async def cancel_managebots_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Cancel any pending /managebots prompt."""
+    user = update.effective_user
+    if not user or user.id != ADMIN_USER_ID:
+        return
+    pending = context.bot_data.get("managebots_pending", {})
+    if pending.pop(user.id, None):
+        await update.message.reply_text("❌ Bot Manager action cancelled.", reply_markup=_managebots_menu_markup())
+    else:
+        await update.message.reply_text("ℹ️ Nothing to cancel.")
 
 
 async def replacetoken_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -434,6 +825,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"2. They are forwarded directly to you\n"
             f"3. <b>Reply</b> to any forwarded message to respond\n\n"
             f"🤖 <b>Bot Management Commands:</b>\n"
+            f"🎛️ <code>/managebots</code> — Check status, add &amp; remove bots\n"
             f"📡 <code>/fleet</code> — View live status of all bot slots\n"
             f"👥 <code>/users</code> — View saved user @usernames across all bots\n"
             f"🔑 <code>/replacetoken &lt;slot|@old&gt; &lt;token&gt;</code> — Hot-swap banned bot token live\n"
@@ -739,6 +1131,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ── ADMIN PATH ────────────────────────────────────────────────────────────
     if user_id == ADMIN_USER_ID:
         if not message.reply_to_message:
+            pending_action = context.bot_data.get("managebots_pending", {}).get(user_id)
+            if pending_action and pending_action.get("action") == "add_bot" and is_text:
+                context.bot_data["managebots_pending"].pop(user_id, None)
+                res_html = await _execute_add_bot(message.text, user_id)
+                await message.reply_text(res_html, parse_mode='HTML', reply_markup=_managebots_menu_markup())
+                return
             await message.reply_text(
                 "ℹ️ <b>How to reply to a user:</b>\n\n"
                 "Simply <b>Reply</b> to their forwarded message (text, photo, or media).\n"
@@ -921,6 +1319,10 @@ def main():
         )
 
         application.add_handler(CommandHandler("start", start_command))
+        application.add_handler(CommandHandler("managebots", managebots_command))
+        application.add_handler(CommandHandler("botmanager", managebots_command))
+        application.add_handler(CommandHandler("cancel", cancel_managebots_command))
+        application.add_handler(CallbackQueryHandler(managebots_callback, pattern=r"^bm_"))
         application.add_handler(CommandHandler("fleet", fleet_status_command))
         application.add_handler(CommandHandler("botstatus", fleet_status_command))
         application.add_handler(CommandHandler("users", users_command))

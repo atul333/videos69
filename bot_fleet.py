@@ -613,6 +613,165 @@ def update_env_bot_token(
     return True, f"Updated {', '.join(updated_keys)}"
 
 
+def add_env_bot_slot(
+    token: str,
+    new_username: str = "",
+    channel_id: Optional[int] = None,
+    max_message_id: Optional[int] = None,
+    target_slot: Optional[int] = None,
+    env_path: Optional[str] = None,
+) -> tuple[bool, int, str]:
+    """Atomically add a new bot slot to .env, auto-selecting the next free slot if omitted."""
+    path = env_path or DEFAULT_ENV_FILE
+    norm = _norm_token(token)
+    if not _TOKEN_FORMAT_RE.match(norm):
+        return False, 0, "Invalid bot token format."
+
+    raw_text = ""
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw_text = f.read()
+        except Exception as e:
+            return False, 0, f"Failed reading .env: {e}"
+
+    existing_cfgs = load_bot_configs_from_env_file(path)
+    for cfg in existing_cfgs:
+        if _norm_token(cfg.get("token")) == norm:
+            return False, int(cfg["slot"]), f"Token already configured in Slot #{cfg['slot']}."
+
+    occupied = {int(c["slot"]) for c in existing_cfgs}
+    if target_slot is not None:
+        slot_num = int(target_slot)
+        if slot_num < 1:
+            return False, 0, "Slot number must be >= 1."
+        if slot_num in occupied:
+            return False, slot_num, f"Slot #{slot_num} is already occupied. Use /replacetoken or pick another slot."
+    else:
+        slot_num = 1 if 1 not in occupied else 2
+        while slot_num in occupied:
+            slot_num += 1
+
+    env_map = _read_env_map(path)
+    use_base_slot1 = slot_num == 1 and "BOT_TOKEN" in env_map and "BOT_TOKEN_1" not in env_map
+    updates: dict[str, str] = {}
+
+    if use_base_slot1:
+        updates["BOT_TOKEN"] = norm
+        if new_username:
+            updates["BOT_USERNAME"] = new_username.strip().lstrip("@")
+        if channel_id is not None:
+            updates["CHANNEL_ID"] = str(int(channel_id))
+        if max_message_id is not None:
+            updates["MAX_MESSAGE_ID"] = str(int(max_message_id))
+        note = "Added Slot #1 (BOT_TOKEN)"
+    else:
+        updates[f"BOT_TOKEN_{slot_num}"] = norm
+        if new_username:
+            updates[f"BOT_USERNAME_{slot_num}"] = new_username.strip().lstrip("@")
+        if channel_id is not None:
+            updates[f"CHANNEL_ID_{slot_num}"] = str(int(channel_id))
+        if max_message_id is not None:
+            updates[f"MAX_MESSAGE_ID_{slot_num}"] = str(int(max_message_id))
+        note = f"Added Slot #{slot_num} (BOT_TOKEN_{slot_num})"
+
+    new_content = _replace_or_append_env_assignments(raw_text, updates)
+    tmp_path = f"{path}.tmp"
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(new_content)
+        os.replace(tmp_path, path)
+    except Exception as e:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+        return False, slot_num, f"Failed writing .env: {e}"
+
+    for k, v in updates.items():
+        os.environ[k] = v
+
+    return True, slot_num, note
+
+
+def remove_env_bot_slot(
+    target_slot: int,
+    old_token: str = "",
+    env_path: Optional[str] = None,
+) -> tuple[bool, str]:
+    """Atomically clear/remove a bot slot from .env while preserving slot layout."""
+    path = env_path or DEFAULT_ENV_FILE
+    if not os.path.exists(path):
+        return True, "Removed (no .env file present)"
+
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw_text = f.read()
+    except Exception as e:
+        return False, f"Failed reading .env: {e}"
+
+    env_map = _read_env_map(path)
+    slot_num = int(target_slot)
+    norm_old = _norm_token(old_token)
+    updates: dict[str, str] = {}
+    cleared: list[str] = []
+
+    for prefix in ("BOT_TOKEN", "BOT_USERNAME", "CHANNEL_ID", "CHANNEL_USERNAME", "MAX_MESSAGE_ID", "MIN_MESSAGE_ID"):
+        k = f"{prefix}_{slot_num}"
+        if k in env_map:
+            updates[k] = ""
+            if prefix == "BOT_TOKEN":
+                cleared.append(k)
+
+    tokens_list = _split_bot_tokens(env_map.get("BOT_TOKENS", ""))
+    if tokens_list and (norm_old in tokens_list or (0 <= slot_num - 1 < len(tokens_list) and not cleared)):
+        if norm_old and norm_old in tokens_list:
+            new_list = [t for t in tokens_list if t != norm_old]
+        else:
+            new_list = [t for i, t in enumerate(tokens_list) if i != (slot_num - 1)]
+        updates["BOT_TOKENS"] = ",".join(new_list)
+        cleared.append("BOT_TOKENS")
+
+    single_tok = _norm_token(env_map.get("BOT_TOKEN", ""))
+    if single_tok and (
+        (norm_old and single_tok == norm_old)
+        or (slot_num == 1 and not cleared)
+    ):
+        updates["BOT_TOKEN"] = ""
+        if "BOT_USERNAME" in env_map:
+            updates["BOT_USERNAME"] = ""
+        cleared.append("BOT_TOKEN")
+
+    if not updates:
+        return True, f"Slot #{slot_num} was already empty in .env"
+
+    new_content = _replace_or_append_env_assignments(raw_text, updates)
+    tmp_path = f"{path}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(new_content)
+        os.replace(tmp_path, path)
+    except Exception as e:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+        return False, f"Failed writing .env: {e}"
+
+    for k, v in updates.items():
+        if v:
+            os.environ[k] = v
+        else:
+            os.environ.pop(k, None)
+
+    return True, f"Cleared {', '.join(cleared) or f'Slot #{slot_num}'}"
+
+
 def upsert_bot_in_working_list(
     new_username: str,
     old_username: str = "",
@@ -771,6 +930,10 @@ async def ensure_fleet_tables(db_path: str) -> None:
                 ON fleet_commands(status, id);
             """
         )
+        async with db.execute("PRAGMA table_info(fleet_commands)") as cur:
+            cols = {row[1] for row in await cur.fetchall()}
+        if "extra_json" not in cols:
+            await db.execute("ALTER TABLE fleet_commands ADD COLUMN extra_json TEXT DEFAULT ''")
         await db.commit()
     finally:
         await db.close()
@@ -851,6 +1014,8 @@ async def _merged_fleet_view(db_path: str, env_path: Optional[str] = None) -> li
             "status": str(r.get("status") or ("configured" if token else "unknown")),
             "last_error": str(r.get("last_error") or ""),
             "updated_at": str(r.get("updated_at") or ""),
+            "channel_identifier": c.get("channel_identifier"),
+            "max_message_id": c.get("max_message_id"),
         })
     return merged
 
@@ -916,6 +1081,59 @@ async def resolve_target_slot(
     return None, merged, f"Could not find bot slot matching '{raw}'."
 
 
+async def enqueue_fleet_command(
+    db_path: str,
+    cmd_type: str,
+    slot: int,
+    old_token: str = "",
+    old_username: str = "",
+    new_token: str = "",
+    new_username: str = "",
+    requested_by: int = 0,
+    extra: Optional[dict] = None,
+) -> int:
+    """Queue a live fleet management command (replace_token, add_bot, remove_bot) in SQLite."""
+    await ensure_fleet_tables(db_path)
+    now_iso = _now_utc().isoformat()
+    extra_str = json.dumps(extra) if extra else ""
+    db = await _open_fleet_db(db_path)
+    try:
+        await db.execute(
+            "UPDATE fleet_commands SET status='superseded', result_msg=?, "
+            "old_token=?, new_token=?, processed_at=? "
+            "WHERE slot=? AND status='pending'",
+            (
+                f"Superseded by newer {cmd_type}",
+                mask_token(old_token) if old_token else "",
+                mask_token(new_token) if new_token else "",
+                now_iso,
+                int(slot),
+            ),
+        )
+        cur = await db.execute(
+            """
+            INSERT INTO fleet_commands
+                (cmd_type, slot, old_token, old_username, new_token, new_username, status, requested_by, extra_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+            """,
+            (
+                str(cmd_type),
+                int(slot),
+                mask_token(old_token) if old_token else "",
+                str(old_username or "").strip().lstrip("@"),
+                _norm_token(new_token) if new_token else "",
+                str(new_username or "").strip().lstrip("@"),
+                int(requested_by or 0),
+                extra_str,
+                now_iso,
+            ),
+        )
+        await db.commit()
+        return int(cur.lastrowid or 0)
+    finally:
+        await db.close()
+
+
 async def enqueue_replace_token_command(
     db_path: str,
     slot: int,
@@ -926,45 +1144,82 @@ async def enqueue_replace_token_command(
     requested_by: int = 0,
 ) -> int:
     """Queue a live hot-swap command in premium_shared.db for BotFleetManager."""
-    await ensure_fleet_tables(db_path)
-    now_iso = _now_utc().isoformat()
-    db = await _open_fleet_db(db_path)
+    return await enqueue_fleet_command(
+        db_path=db_path,
+        cmd_type="replace_token",
+        slot=slot,
+        old_token=old_token,
+        old_username=old_username,
+        new_token=new_token,
+        new_username=new_username,
+        requested_by=requested_by,
+    )
+
+
+async def enqueue_add_bot_command(
+    db_path: str,
+    slot: int,
+    new_token: str,
+    new_username: str = "",
+    channel_id: Optional[int] = None,
+    max_message_id: Optional[int] = None,
+    requested_by: int = 0,
+) -> int:
+    """Queue a live add_bot command in premium_shared.db."""
+    extra = {}
+    if channel_id is not None:
+        extra["channel_id"] = int(channel_id)
+    if max_message_id is not None:
+        extra["max_message_id"] = int(max_message_id)
+    return await enqueue_fleet_command(
+        db_path=db_path,
+        cmd_type="add_bot",
+        slot=slot,
+        new_token=new_token,
+        new_username=new_username,
+        requested_by=requested_by,
+        extra=extra or None,
+    )
+
+
+async def enqueue_remove_bot_command(
+    db_path: str,
+    slot: int,
+    old_token: str = "",
+    old_username: str = "",
+    requested_by: int = 0,
+) -> int:
+    """Queue a live remove_bot command in premium_shared.db."""
+    return await enqueue_fleet_command(
+        db_path=db_path,
+        cmd_type="remove_bot",
+        slot=slot,
+        old_token=old_token,
+        old_username=old_username,
+        requested_by=requested_by,
+    )
+
+
+async def delete_fleet_status_slot(db_path: str, slot: int) -> None:
+    """Delete a slot row from fleet_status when removing an offline bot."""
+    if not db_path or not os.path.exists(db_path):
+        return
     try:
-        # Supersede any older still-pending command for the same slot
-        await db.execute(
-            "UPDATE fleet_commands SET status='superseded', result_msg='Superseded by newer /replacetoken', "
-            "old_token=?, new_token=?, processed_at=? "
-            "WHERE slot=? AND status='pending'",
-            (mask_token(old_token), mask_token(new_token), now_iso, int(slot)),
-        )
-        cur = await db.execute(
-            """
-            INSERT INTO fleet_commands
-                (cmd_type, slot, old_token, old_username, new_token, new_username, status, requested_by, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-            """,
-            (
-                "replace_token",
-                int(slot),
-                mask_token(old_token) if old_token else "",
-                str(old_username or "").strip().lstrip("@"),
-                _norm_token(new_token),
-                str(new_username or "").strip().lstrip("@"),
-                int(requested_by or 0),
-                now_iso,
-            ),
-        )
-        await db.commit()
-        return int(cur.lastrowid or 0)
-    finally:
-        await db.close()
+        db = await _open_fleet_db(db_path)
+        try:
+            await db.execute("DELETE FROM fleet_status WHERE slot = ?", (int(slot),))
+            await db.commit()
+        finally:
+            await db.close()
+    except Exception:
+        pass
 
 
 async def format_fleet_status_from_db(
     db_path: str,
     env_path: Optional[str] = None,
 ) -> str:
-    """Format an HTML fleet overview message for Admin Bot (/fleet)."""
+    """Format an HTML fleet overview message for Admin Bot (/fleet / /managebots)."""
     merged = await _merged_fleet_view(db_path, env_path=env_path)
     if not merged:
         return "⚠️ No bot slots configured in <code>.env</code> yet."
@@ -989,13 +1244,15 @@ async def format_fleet_status_from_db(
     for r in merged:
         icon = status_icons.get(r["status"], f"⚪ {r['status'].upper()}")
         uname = f"@{r['username']}" if r["username"] else "(unknown)"
+        ch_info = f" | ch=<code>{html.escape(str(r['channel_identifier']))}</code>" if r.get("channel_identifier") is not None else ""
+        max_info = f" | max=<code>{r['max_message_id']}</code>" if r.get("max_message_id") is not None else ""
         err_part = f"\n   ↳ <i>{html.escape(r['last_error'][:90])}</i>" if r["last_error"] else ""
         lines.append(
-            f"<b>#{r['slot']}</b> {html.escape(uname)} — {icon} | <code>{html.escape(r['masked_token'])}</code>{err_part}"
+            f"<b>#{r['slot']}</b> {html.escape(uname)} — {icon} | <code>{html.escape(r['masked_token'])}</code>{ch_info}{max_info}{err_part}"
         )
 
     lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append("💡 Swap a banned bot live: <code>/replacetoken &lt;slot|@bot&gt; &lt;new_token&gt;</code>")
+    lines.append("💡 Manage live: <code>/managebots</code> or <code>/replacetoken &lt;slot|@bot&gt; &lt;token&gt;</code>")
     return "\n".join(lines)
 
 
@@ -1296,7 +1553,7 @@ class BotFleetManager:
             now_iso = _now_utc().isoformat()
             db = await _open_fleet_db(db_path)
             try:
-                for slot in self.slots:
+                for slot in list(self.slots):
                     uname = (slot.username or slot.hint_username or "").strip().lstrip("@")
                     started_iso = slot.started_at.isoformat() if slot.started_at else ""
                     await db.execute(
@@ -1322,6 +1579,12 @@ class BotFleetManager:
                             now_iso,
                         ),
                     )
+                active_slot_nums = [int(s.slot) for s in self.slots]
+                if active_slot_nums:
+                    ph = ",".join("?" for _ in active_slot_nums)
+                    await db.execute(f"DELETE FROM fleet_status WHERE slot NOT IN ({ph})", active_slot_nums)
+                else:
+                    await db.execute("DELETE FROM fleet_status")
                 await db.commit()
             finally:
                 await db.close()
@@ -1478,6 +1741,159 @@ class BotFleetManager:
         await self._sync_fleet_status_db()
         return False, f"Slot #{target.slot} failed to start ({label}): {str(start_exc)[:180]}"
 
+    async def add_slot_live(
+        self,
+        slot_num: int,
+        new_token: str,
+        new_username: str = "",
+        channel_id: Optional[int] = None,
+        max_message_id: Optional[int] = None,
+        start_fn: Optional[Callable[[BotSlotState, "BotFleetManager"], Awaitable[None]]] = None,
+    ) -> tuple[bool, str]:
+        """Add and start a new bot slot live without restarting sibling bots."""
+        existing = next((s for s in self.slots if s.slot == int(slot_num)), None)
+        if existing is not None:
+            return await self.replace_slot_token(
+                slot_num=int(slot_num),
+                new_token=new_token,
+                new_username=new_username,
+                start_fn=start_fn,
+            )
+
+        norm_new = _norm_token(new_token)
+        if not _TOKEN_FORMAT_RE.match(norm_new):
+            return False, "Invalid Telegram bot token format."
+
+        for other in self.slots:
+            if _norm_token(other.token) == norm_new and other.status not in ("banned", "stopped"):
+                return False, f"Token already active in Slot #{other.slot} ({other.display_username})."
+
+        boot_fn = start_fn or getattr(self, "_start_single_bot_fn", None)
+        if boot_fn is None:
+            return False, "Fleet start handler not initialized."
+
+        # Resolve per-slot channel & max_message_id from args or .env defaults
+        env_map = _read_env_map()
+        env_cfgs = load_bot_configs_from_env_file()
+        matched_cfg = next((c for c in env_cfgs if int(c["slot"]) == int(slot_num)), None)
+        ch_id = channel_id if channel_id is not None else (matched_cfg.get("channel_id") if matched_cfg else _parse_int_opt(env_map.get("CHANNEL_ID")))
+        ch_uname = str(matched_cfg.get("channel_username", "") if matched_cfg else env_map.get("CHANNEL_USERNAME", "")).strip().lstrip("@")
+        ch_ident = ch_id if ch_id is not None else (matched_cfg.get("channel_identifier") if matched_cfg else (f"@{ch_uname}" if ch_uname else -1003067861005))
+        min_id = int(matched_cfg.get("min_message_id") or 1) if matched_cfg else max(1, _parse_int_opt(env_map.get("MIN_MESSAGE_ID"), 1) or 1)
+        max_id = int(max_message_id) if max_message_id is not None else (int(matched_cfg.get("max_message_id") or 10) if matched_cfg else max(min_id, _parse_int_opt(env_map.get("MAX_MESSAGE_ID"), 10) or 10))
+        clean_uname = str(new_username or "").strip().lstrip("@")
+
+        new_slot = BotSlotState(
+            slot=int(slot_num),
+            token=norm_new,
+            masked_token=mask_token(norm_new),
+            hint_username=clean_uname,
+            username=clean_uname,
+            channel_id=ch_id,
+            channel_username=ch_uname,
+            channel_identifier=ch_ident,
+            min_message_id=min_id,
+            max_message_id=max_id,
+            status="starting",
+        )
+        self.slots.append(new_slot)
+        self.slots.sort(key=lambda s: s.slot)
+        self._by_token[norm_new] = new_slot
+
+        os.environ[f"BOT_TOKEN_{new_slot.slot}"] = norm_new
+        if ch_id is not None:
+            os.environ[f"CHANNEL_ID_{new_slot.slot}"] = str(ch_id)
+        os.environ[f"MAX_MESSAGE_ID_{new_slot.slot}"] = str(max_id)
+
+        start_exc: Optional[Exception] = None
+        async with new_slot._lock:
+            try:
+                await boot_fn(new_slot, self)
+                new_slot.status = "running"
+                new_slot.started_at = _now_utc()
+                new_slot.last_ok_at = new_slot.started_at
+                new_slot.consecutive_failures = 0
+                new_slot.last_error = ""
+                new_slot.alerted_kind = None
+            except Exception as exc:
+                start_exc = exc
+
+        if start_exc is None:
+            uname_final = (new_slot.username or clean_uname).strip().lstrip("@")
+            if uname_final:
+                upsert_bot_in_working_list(uname_final, working_bots_path=self.working_bots_path)
+            await self._sync_fleet_status_db()
+            now_ist = (_now_utc() + _IST_OFFSET).strftime("%d %b %Y, %I:%M %p IST")
+            alert_html = (
+                "✅ <b>LIVE BOT ADDED</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"🤖 <b>Bot Slot:</b> #{new_slot.slot}\n"
+                f"🔖 <b>Username:</b> {html.escape(new_slot.display_username)}\n"
+                f"📡 <b>Channel:</b> <code>{html.escape(str(new_slot.channel_identifier))}</code> (max={new_slot.max_message_id})\n"
+                f"📊 <b>Fleet Active:</b> {self.active_count()}/{len(self.slots)} bots\n"
+                f"⏰ <b>Time:</b> {now_ist}"
+            )
+            sess = await self._get_session()
+            await send_admin_bot_alert(alert_html, session=sess)
+            logger.info("✅ [Fleet] Live added Slot #%d (%s)", new_slot.slot, new_slot.display_username)
+            return True, f"Slot #{new_slot.slot} ({new_slot.display_username}) added live"
+
+        label, is_fatal = classify_bot_error(start_exc, from_get_me=True)
+        new_slot.last_error = str(start_exc)[:300]
+        if is_fatal:
+            await self._stop_and_alert_banned(new_slot, start_exc, label)
+        else:
+            async with new_slot._lock:
+                await self.stop_slot(new_slot)
+                new_slot.status = "dead"
+                new_slot.alerted_kind = "dead"
+        await self._sync_fleet_status_db()
+        return False, f"Slot #{new_slot.slot} failed to start ({label}): {str(start_exc)[:180]}"
+
+    async def remove_slot_live(self, slot_num: int) -> tuple[bool, str]:
+        """Stop and remove a bot slot live without restarting sibling bots."""
+        target: Optional[BotSlotState] = next((s for s in self.slots if s.slot == int(slot_num)), None)
+        if target is None:
+            await self._sync_fleet_status_db()
+            return True, f"Slot #{slot_num} was not active (cleaned state)."
+
+        async with target._lock:
+            old_display = target.display_username
+            old_clean = old_display.lstrip("@") if old_display != "(unknown)" else ""
+            old_norm = _norm_token(target.token)
+
+            await self.stop_slot(target)
+            target.status = "stopped"
+            target.application = None
+
+            if old_norm and self._by_token.get(old_norm) is target:
+                self._by_token.pop(old_norm, None)
+            if target in self.slots:
+                self.slots.remove(target)
+
+        if old_clean:
+            remove_bot_from_working_list([old_clean], self.working_bots_path)
+
+        for prefix in ("BOT_TOKEN", "BOT_USERNAME", "CHANNEL_ID", "CHANNEL_USERNAME", "MAX_MESSAGE_ID", "MIN_MESSAGE_ID"):
+            os.environ.pop(f"{prefix}_{target.slot}", None)
+        if target.slot == 1 and _norm_token(os.getenv("BOT_TOKEN", "")) == old_norm:
+            os.environ.pop("BOT_TOKEN", None)
+
+        await self._sync_fleet_status_db()
+        now_ist = (_now_utc() + _IST_OFFSET).strftime("%d %b %Y, %I:%M %p IST")
+        alert_html = (
+            "🗑️ <b>LIVE BOT REMOVED</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"🤖 <b>Bot Slot:</b> #{target.slot}\n"
+            f"🔖 <b>Username:</b> {html.escape(old_display)}\n"
+            f"📊 <b>Fleet Active:</b> {self.active_count()}/{len(self.slots)} bots\n"
+            f"⏰ <b>Time:</b> {now_ist}"
+        )
+        sess = await self._get_session()
+        await send_admin_bot_alert(alert_html, session=sess)
+        logger.info("🗑️ [Fleet] Live removed Slot #%d (%s)", target.slot, old_display)
+        return True, f"Slot #{target.slot} ({old_display}) stopped and removed"
+
     async def process_pending_commands_once(self) -> int:
         """Process any pending fleet_commands rows once; returns count handled."""
         db_path = self.shared_db_path or _get_shared_db_path()
@@ -1489,7 +1905,7 @@ class BotFleetManager:
         try:
             db.row_factory = aiosqlite.Row
             async with db.execute(
-                "SELECT id, cmd_type, slot, old_token, old_username, new_token, new_username "
+                "SELECT id, cmd_type, slot, old_token, old_username, new_token, new_username, extra_json "
                 "FROM fleet_commands WHERE status='pending' ORDER BY id ASC"
             ) as cur:
                 rows = [dict(r) for r in await cur.fetchall()]
@@ -1499,13 +1915,34 @@ class BotFleetManager:
         handled = 0
         for row in rows:
             cmd_id = int(row["id"])
-            if row["cmd_type"] != "replace_token":
+            ctype = str(row["cmd_type"])
+            slot_num = int(row["slot"])
+            extra = {}
+            if row.get("extra_json"):
+                try:
+                    extra = json.loads(row["extra_json"]) or {}
+                except Exception:
+                    extra = {}
+
+            if ctype == "replace_token":
+                ok, msg = await self.replace_slot_token(
+                    slot_num=slot_num,
+                    new_token=str(row["new_token"]),
+                    new_username=str(row.get("new_username") or ""),
+                )
+            elif ctype == "add_bot":
+                ok, msg = await self.add_slot_live(
+                    slot_num=slot_num,
+                    new_token=str(row["new_token"]),
+                    new_username=str(row.get("new_username") or ""),
+                    channel_id=extra.get("channel_id"),
+                    max_message_id=extra.get("max_message_id"),
+                )
+            elif ctype == "remove_bot":
+                ok, msg = await self.remove_slot_live(slot_num=slot_num)
+            else:
                 continue
-            ok, msg = await self.replace_slot_token(
-                slot_num=int(row["slot"]),
-                new_token=str(row["new_token"]),
-                new_username=str(row.get("new_username") or ""),
-            )
+
             now_iso = _now_utc().isoformat()
             db2 = await _open_fleet_db(db_path)
             try:
@@ -1514,7 +1951,7 @@ class BotFleetManager:
                     (
                         "done" if ok else "failed",
                         msg[:300],
-                        mask_token(str(row["new_token"])),
+                        mask_token(str(row["new_token"])) if row.get("new_token") else "",
                         now_iso,
                         cmd_id,
                     ),
@@ -1560,7 +1997,7 @@ class BotFleetManager:
             except asyncio.TimeoutError:
                 pass
 
-            for slot in self.slots:
+            for slot in list(self.slots):
                 if self._stop_event.is_set():
                     break
                 if slot.status in ("banned", "stopped"):
