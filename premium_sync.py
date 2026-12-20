@@ -981,6 +981,133 @@ async def get_recent_shared_users(limit: int = 25) -> tuple[int, int, list[dict]
         return 0, 0, []
 
 
+async def get_users_for_bot(bot_username: str) -> list[int]:
+    """Return unique user_ids who have started a specific bot (most recently seen first)."""
+    bot_key = _format_bot_username(bot_username).lower()
+    if not bot_key:
+        return []
+    if not _db_ready:
+        await init_premium_sync()
+    if not _db_ready:
+        return []
+    seen: set[int] = set()
+    ordered: list[int] = []
+    try:
+        db = await _open_db()
+        async with db.execute(
+            """
+            SELECT user_id
+            FROM bot_user_starts
+            WHERE LOWER(bot_username) = ?
+            ORDER BY last_seen_at DESC
+            """,
+            (bot_key,),
+        ) as cur:
+            async for row in cur:
+                uid = int(row[0])
+                if uid not in seen:
+                    seen.add(uid)
+                    ordered.append(uid)
+
+        async with db.execute(
+            """
+            SELECT user_id
+            FROM shared_users
+            WHERE LOWER(started_bot) = ?
+            ORDER BY last_seen DESC
+            """,
+            (bot_key,),
+        ) as cur:
+            async for row in cur:
+                uid = int(row[0])
+                if uid not in seen:
+                    seen.add(uid)
+                    ordered.append(uid)
+        await db.close()
+    except Exception as e:
+        print(f"⚠️ [SharedSync] get_users_for_bot error ({bot_key}): {e}")
+    return ordered
+
+
+async def get_user_bot_routes() -> dict[int, list[str]]:
+    """Return {user_id: [bot_username_lower, ...]} for all known users (most recent first).
+
+    Users who exist only in shared_users with no bot recorded get an empty list [] so
+    cross-bot broadcast can try fallback bots automatically.
+    """
+    routes: dict[int, list[str]] = {}
+    if not _db_ready:
+        await init_premium_sync()
+    if not _db_ready:
+        return routes
+    try:
+        db = await _open_db()
+        async with db.execute(
+            """
+            SELECT user_id, bot_username
+            FROM bot_user_starts
+            ORDER BY last_seen_at DESC
+            """
+        ) as cur:
+            async for row in cur:
+                uid = int(row[0])
+                bkey = _format_bot_username(row[1]).lower()
+                lst = routes.setdefault(uid, [])
+                if bkey and bkey not in lst:
+                    lst.append(bkey)
+
+        async with db.execute(
+            "SELECT user_id, started_bot FROM shared_users ORDER BY last_seen DESC"
+        ) as cur:
+            async for row in cur:
+                uid = int(row[0])
+                bkey = _format_bot_username(row[1]).lower()
+                lst = routes.setdefault(uid, [])
+                if bkey and bkey not in lst:
+                    lst.append(bkey)
+        await db.close()
+    except Exception as e:
+        print(f"⚠️ [SharedSync] get_user_bot_routes error: {e}")
+    return routes
+
+
+async def record_user_bot_reachable(user_id: int, bot_username: str) -> None:
+    """Record that user_id is reachable via bot_username without touching username cache."""
+    if not user_id:
+        return
+    bot_clean = _format_bot_username(bot_username)
+    if not bot_clean:
+        return
+    if not _db_ready:
+        await init_premium_sync()
+    if not _db_ready:
+        return
+    now_iso = _ser(_now_utc())
+    _synced_bot_starts.add((int(user_id), bot_clean))
+    async with _write_lock:
+        try:
+            db = await _open_db()
+            await db.execute(
+                """
+                INSERT INTO bot_user_starts
+                    (user_id, bot_username, username, first_name, first_started_at, last_seen_at)
+                VALUES (
+                    ?, ?,
+                    (SELECT username FROM shared_users WHERE user_id = ?),
+                    COALESCE((SELECT first_name FROM shared_users WHERE user_id = ?), ''),
+                    ?, ?
+                )
+                ON CONFLICT(user_id, bot_username) DO UPDATE SET
+                    last_seen_at = excluded.last_seen_at
+                """,
+                (int(user_id), bot_clean, int(user_id), int(user_id), now_iso, now_iso),
+            )
+            await db.commit()
+            await db.close()
+        except Exception as e:
+            print(f"⚠️ [SharedSync] record_user_bot_reachable error uid={user_id}: {e}")
+
+
 async def sync_existing_users_batch(users_list: list) -> None:
     """
     One-time startup batch insert of existing users into shared_users.

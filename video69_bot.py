@@ -1,4 +1,6 @@
 import os
+import html
+import io
 import random
 import json
 import subprocess
@@ -13,6 +15,7 @@ from dotenv import load_dotenv, dotenv_values
 sys.stdout.reconfigure(line_buffering=True)
 sys.stderr.reconfigure(line_buffering=True)
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardRemove
+from telegram.error import RetryAfter
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
     ContextTypes, MessageHandler, ChatMemberHandler, filters,
@@ -48,6 +51,9 @@ from premium_sync import (
     register_bot_token,
     # Central users sync (zero-load username tracking in premium_shared.db)
     record_user_bot_start,
+    record_user_bot_reachable,
+    get_users_for_bot,
+    get_user_bot_routes,
     sync_user_action_fast,
     sync_existing_users_batch,
     load_all_shared_users,
@@ -126,13 +132,20 @@ MAX_CONCURRENT_REQUESTS = 16
 request_semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
 
 # ── Admin broadcast state ─────────────────────────────────────────────────────
-# Stores per-broadcast message IDs so EACH broadcast can be deleted independently.
-# Format: {broadcast_id: {'ids': {user_id: message_id}, 'label': str, 'sent': int}}
+# Stores per-broadcast deliveries so EACH broadcast/post can be deleted via the
+# exact bot token that sent each message.
+# Format: {bc_id: {'deliveries': [(bot_token, uid, msg_id), ...], 'ids': {}, 'label': str,
+#                  'sent': int, 'bot_token': str, 'mode': 'all'|'single', 'scope_label': str}}
 # Capped at _MAX_BROADCAST_HISTORY entries; oldest removed when cap is hit.
 _broadcast_history: dict[str, dict] = {}
 _MAX_BROADCAST_HISTORY = 20          # keep last 20 broadcasts in memory
-# ConversationHandler state for /broadcast flow
+# ConversationHandler states for /broadcast (all bots) and /post (single bot)
 _BROADCAST_WAITING = 1
+_POST_WAITING = 2
+# Telegram allows ~30 msg/sec per bot token; cap at 10 users/sec per bot to stay safe.
+BROADCAST_RATE_PER_SEC = max(1, int(os.getenv("BROADCAST_RATE_PER_SEC", "10")))
+BROADCAST_MIN_INTERVAL = 1.0 / BROADCAST_RATE_PER_SEC  # 0.1s per user per bot
+_TELEGRAM_MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024  # Bot API file download limit (20 MB)
 
 # ── /stats cooldown ──
 # Prevents the bot from sending duplicate stats messages when /stats is
@@ -2200,9 +2213,11 @@ async def admin_help_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         "  /botstatus — Health status of all running bots\n"
         "  /videolikes — Like/dislike stats for all videos\n"
         "             (overall totals + top 5 & bottom 5)\n\n"
-        "📢 *Broadcasts*\n"
-        "  /broadcast — Send a message to ALL users\n"
-        "  /deletebroadcast — Delete a previously sent broadcast\n\n"
+        "📢 *Broadcasts & Per-Bot Posting*\n"
+        f"  /broadcast — Send to ALL bots each user started ({BROADCAST_RATE_PER_SEC}/sec per bot)\n"
+        "  /post — Post ONLY in the current bot (only users who started this bot)\n"
+        "  /post `<slot|@bot>` — Post ONLY in a specific bot (e.g. `/post 5`)\n"
+        "  /deletebroadcast — Delete a previously sent broadcast or post\n\n"
         "🧹 *Maintenance*\n"
         "  /cleanvideos — Delete overdue video messages\n"
         "               (stuck after bot restart)\n\n"
@@ -2213,119 +2228,741 @@ async def admin_help_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await update.message.reply_text(text, parse_mode='Markdown')
 
 
+class _BotRateLimiter:
+    """Per-bot-token monotonic rate limiter enforcing <= BROADCAST_RATE_PER_SEC (10/sec)."""
+
+    def __init__(self, min_interval: float = BROADCAST_MIN_INTERVAL):
+        self.min_interval = max(0.0, float(min_interval))
+        self._last_sent: dict[str, float] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    def _get_lock(self, bot_token: str) -> asyncio.Lock:
+        lock = self._locks.get(bot_token)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[bot_token] = lock
+        return lock
+
+    async def wait(self, bot_token: str) -> None:
+        lock = self._get_lock(bot_token)
+        async with lock:
+            now = _time.monotonic()
+            last = self._last_sent.get(bot_token)
+            if last is not None:
+                wait_for = self.min_interval - (now - last)
+                if wait_for > 0:
+                    await asyncio.sleep(wait_for)
+            self._last_sent[bot_token] = _time.monotonic()
+
+    async def backoff(self, bot_token: str, seconds: float) -> None:
+        delay = max(0.5, float(seconds))
+        lock = self._get_lock(bot_token)
+        async with lock:
+            await asyncio.sleep(delay)
+            self._last_sent[bot_token] = _time.monotonic()
+
+
+_broadcast_rate_limiter = _BotRateLimiter()
+
+
+class _CrossBotUnsupportedError(Exception):
+    """Raised when a broadcast message cannot be re-sent by a different bot."""
+
+
+def _get_active_broadcast_bots(context: ContextTypes.DEFAULT_TYPE) -> list[dict]:
+    """Return active fleet bots as dicts, always including context.bot."""
+    bots: list[dict] = []
+    seen_tokens: set[str] = set()
+    cur_tok = _get_bot_token(context)
+    cur_uname = _get_bot_username(context)
+    cur_bot = getattr(context, "bot", None)
+
+    if _fleet_manager and _fleet_manager.slots:
+        for slot in _fleet_manager.slots:
+            if slot.status in ("dead", "banned", "stopped"):
+                continue
+            bot_obj = getattr(getattr(slot, "application", None), "bot", None)
+            if bot_obj is None:
+                continue
+            uname = str(slot.username or slot.hint_username or getattr(bot_obj, "username", "") or "").strip().lstrip("@")
+            bots.append({
+                "slot": int(slot.slot),
+                "token": slot.token,
+                "username": uname,
+                "key": f"@{uname.lower()}" if uname else "",
+                "bot": bot_obj,
+            })
+            seen_tokens.add(slot.token)
+
+    if cur_bot is not None and cur_tok not in seen_tokens:
+        cur_slot = _fleet_manager.get_slot_by_token(cur_tok) if (_fleet_manager and cur_tok) else None
+        bots.insert(0, {
+            "slot": int(cur_slot.slot) if cur_slot else 1,
+            "token": cur_tok,
+            "username": cur_uname,
+            "key": f"@{cur_uname.lower()}" if cur_uname else "",
+            "bot": cur_bot,
+        })
+    return bots
+
+
+def _resolve_target_bot_entry(target_arg: str, active_bots: list[dict]) -> dict | None:
+    """Resolve a /post <slot|@bot> argument to one active bot entry."""
+    raw = str(target_arg or "").strip()
+    if not raw:
+        return None
+    if raw.lstrip("#").isdigit():
+        slot_num = int(raw.lstrip("#"))
+        return next((b for b in active_bots if b["slot"] == slot_num), None)
+    key = f"@{raw.lstrip('@').lower()}"
+    return next((b for b in active_bots if b["key"] == key), None)
+
+
+def _classify_delivery_error(err: Exception) -> str:
+    """Classify a Telegram send/copy error for cross-bot fallback and cleanup."""
+    err_low = str(err).lower()
+    if "user is deactivated" in err_low:
+        return "deactivated"
+    if any(
+        kw in err_low
+        for kw in (
+            "chat not found",
+            "bot can't initiate conversation",
+            "bot was blocked",
+            "have no rights",
+            "user not found",
+        )
+    ):
+        return "unreachable"
+    return "other"
+
+
+class _BroadcastPayload:
+    """Sends a single admin message via the source bot (copy_message) or other fleet bots.
+
+    For cross-bot media, downloads bytes once from the source bot (up to 20 MB),
+    uploads once per target bot, and caches that target bot's returned file_id.
+    """
+
+    def __init__(self, message, source_bot, source_token: str):
+        self.message = message
+        self.source_bot = source_bot
+        self.source_token = source_token
+        self.from_chat_id = message.chat_id
+        self.message_id = message.message_id
+        self.text = getattr(message, "text", None)
+        self.entities = getattr(message, "entities", None)
+        self.caption = getattr(message, "caption", None)
+        self.caption_entities = getattr(message, "caption_entities", None)
+        self.reply_markup = getattr(message, "reply_markup", None)
+        self.has_spoiler = bool(getattr(message, "has_spoiler", False))
+
+        self.media_kind: str | None = None
+        self.file_obj = None
+        self.filename: str = ""
+        self._raw_bytes: bytes | None = None
+        self._prepared = False
+        self.cross_bot_error: str | None = None
+        self._prep_lock = asyncio.Lock()
+        self._file_ids: dict[str, str] = {}
+        self._upload_locks: dict[str, asyncio.Lock] = {}
+
+        self._detect_media()
+
+    def _detect_media(self) -> None:
+        msg = self.message
+        if getattr(msg, "photo", None):
+            self.media_kind = "photo"
+            self.file_obj = msg.photo[-1]
+            self.filename = "photo.jpg"
+            return
+        defaults = (
+            ("video", "video.mp4"),
+            ("document", "document.bin"),
+            ("audio", "audio.mp3"),
+            ("animation", "animation.mp4"),
+            ("voice", "voice.ogg"),
+            ("video_note", "video_note.mp4"),
+            ("sticker", "sticker.webp"),
+        )
+        for kind, fallback_name in defaults:
+            obj = getattr(msg, kind, None)
+            if obj is not None:
+                self.media_kind = kind
+                self.file_obj = obj
+                self.filename = getattr(obj, "file_name", None) or fallback_name
+                return
+
+    async def _ensure_prepared_for_cross_bot(self) -> None:
+        if self._prepared:
+            return
+        async with self._prep_lock:
+            if self._prepared:
+                return
+            if self.media_kind and self.file_obj is not None:
+                fsize = int(getattr(self.file_obj, "file_size", None) or 0)
+                if fsize > _TELEGRAM_MAX_DOWNLOAD_BYTES:
+                    self.cross_bot_error = (
+                        "Media is larger than Telegram's 20 MB Bot API download limit for cross-bot sending. "
+                        "Run /post directly inside each bot to send large videos."
+                    )
+                else:
+                    try:
+                        tg_file = await self.source_bot.get_file(self.file_obj.file_id)
+                        self._raw_bytes = bytes(await tg_file.download_as_bytearray())
+                    except Exception as exc:
+                        self.cross_bot_error = f"Could not download media for cross-bot sending: {exc}"
+            elif self.text is None:
+                self.cross_bot_error = (
+                    "This message type cannot be re-sent across different bots automatically. "
+                    "Use /post directly inside each bot."
+                )
+            self._prepared = True
+
+    def _extract_file_id(self, sent_msg) -> str | None:
+        if not sent_msg or not self.media_kind:
+            return None
+        if self.media_kind == "photo":
+            photos = getattr(sent_msg, "photo", None)
+            return photos[-1].file_id if photos else None
+        obj = getattr(sent_msg, self.media_kind, None)
+        return getattr(obj, "file_id", None) if obj else None
+
+    async def _send_media_via_bot(self, target_bot, target_token: str, chat_id: int):
+        cached_fid = self._file_ids.get(target_token)
+        if cached_fid:
+            media_arg = cached_fid
+        else:
+            media_arg = io.BytesIO(self._raw_bytes or b"")
+            media_arg.name = self.filename
+
+        kwargs = {"chat_id": chat_id}
+        if self.reply_markup is not None:
+            kwargs["reply_markup"] = self.reply_markup
+
+        kind = self.media_kind
+        if kind in ("photo", "video", "document", "audio", "animation", "voice"):
+            if self.caption is not None:
+                kwargs["caption"] = self.caption
+            if self.caption_entities is not None:
+                kwargs["caption_entities"] = self.caption_entities
+        if kind in ("photo", "video", "animation") and self.has_spoiler:
+            kwargs["has_spoiler"] = True
+
+        if kind == "photo":
+            sent_msg = await target_bot.send_photo(photo=media_arg, **kwargs)
+        elif kind == "video":
+            sent_msg = await target_bot.send_video(video=media_arg, **kwargs)
+        elif kind == "document":
+            sent_msg = await target_bot.send_document(document=media_arg, **kwargs)
+        elif kind == "audio":
+            sent_msg = await target_bot.send_audio(audio=media_arg, **kwargs)
+        elif kind == "animation":
+            sent_msg = await target_bot.send_animation(animation=media_arg, **kwargs)
+        elif kind == "voice":
+            sent_msg = await target_bot.send_voice(voice=media_arg, **kwargs)
+        elif kind == "video_note":
+            sent_msg = await target_bot.send_video_note(video_note=media_arg, **kwargs)
+        elif kind == "sticker":
+            sent_msg = await target_bot.send_sticker(sticker=media_arg, **kwargs)
+        else:
+            raise _CrossBotUnsupportedError(f"Unsupported media type: {kind}")
+
+        if not cached_fid:
+            fid = self._extract_file_id(sent_msg)
+            if fid:
+                self._file_ids[target_token] = fid
+        return sent_msg
+
+    async def send_via(self, target_entry: dict, chat_id: int):
+        target_bot = target_entry["bot"]
+        target_token = target_entry["token"]
+
+        if target_token == self.source_token:
+            return await target_bot.copy_message(
+                chat_id=chat_id,
+                from_chat_id=self.from_chat_id,
+                message_id=self.message_id,
+            )
+
+        await self._ensure_prepared_for_cross_bot()
+        if self.cross_bot_error:
+            raise _CrossBotUnsupportedError(self.cross_bot_error)
+
+        if self.media_kind:
+            if target_token not in self._file_ids:
+                u_lock = self._upload_locks.setdefault(target_token, asyncio.Lock())
+                async with u_lock:
+                    return await self._send_media_via_bot(target_bot, target_token, chat_id)
+            return await self._send_media_via_bot(target_bot, target_token, chat_id)
+
+        return await target_bot.send_message(
+            chat_id=chat_id,
+            text=self.text,
+            entities=self.entities,
+            reply_markup=self.reply_markup,
+        )
+
+
+async def _call_bot_with_rate_limit(bot_token: str, action_fn, max_retries: int = 2, log_label: str = ""):
+    """Execute one Telegram bot call paced at <= BROADCAST_RATE_PER_SEC with RetryAfter handling."""
+    for attempt in range(max_retries + 1):
+        await _broadcast_rate_limiter.wait(bot_token)
+        try:
+            return await action_fn()
+        except RetryAfter as exc:
+            if attempt >= max_retries:
+                raise
+            wait_sec = float(exc.retry_after) + 0.5
+            logger.warning(
+                "⏳ [BroadcastRateLimit] %s RetryAfter %.1fs (attempt %d/%d)",
+                log_label or f"tok={bot_token[:10]}...",
+                wait_sec,
+                attempt + 1,
+                max_retries,
+            )
+            await _broadcast_rate_limiter.backoff(bot_token, wait_sec)
+
+
+def _store_broadcast_history(bc_id: str, entry: dict) -> None:
+    if len(_broadcast_history) >= _MAX_BROADCAST_HISTORY:
+        oldest_key = next(iter(_broadcast_history))
+        del _broadcast_history[oldest_key]
+    _broadcast_history[bc_id] = entry
+
+
 async def admin_broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin-only: /broadcast  — step 1, ask admin to send the message."""
+    """Admin-only: /broadcast — broadcast to ALL users across all active bots (10 users/sec/bot)."""
     if not _is_admin(update.effective_user.id):
         await update.message.reply_text("⛔ You are not authorized to use this command.")
         return ConversationHandler.END
 
+    context.user_data.pop("post_target", None)
+    active_bots = _get_active_broadcast_bots(context)
+    bot_list = ", ".join(
+        f"@{html.escape(b['username'])}" if b["username"] else f"Slot #{b['slot']}"
+        for b in active_bots
+    )
     await update.message.reply_text(
-        "📣 *Broadcast Mode*\n\n"
-        "Send the message you want to broadcast to ALL users.\n"
-        "You can send *text, photo, video, or any media*.\n\n"
+        "📣 <b>All-Bots Broadcast Mode</b>\n\n"
+        f"🤖 Active bots ({len(active_bots)}): <code>{bot_list}</code>\n"
+        f"⚡ Rate limit: <b>{BROADCAST_RATE_PER_SEC} users/sec per bot</b>\n"
+        "🔄 Sends via <b>every active bot each user has started</b> "
+        "(e.g. if a user started Bot 1 &amp; Bot 5, they receive it in both).\n\n"
+        "Send the message to broadcast (<b>text, photo, video, or media</b>).\n"
+        "<i>Tip: Use /post to post only in this bot.</i>\n"
         "Send /cancel to abort.",
-        parse_mode='Markdown'
+        parse_mode='HTML',
     )
     return _BROADCAST_WAITING
 
 
+async def admin_post_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin-only: /post [slot|@bot] — post ONLY in one specific bot to users who started it."""
+    if not _is_admin(update.effective_user.id):
+        await update.message.reply_text("⛔ You are not authorized to use this command.")
+        return ConversationHandler.END
+
+    active_bots = _get_active_broadcast_bots(context)
+    cur_tok = _get_bot_token(context)
+    args = list(context.args or [])
+
+    if args:
+        target = _resolve_target_bot_entry(args[0], active_bots)
+        if target is None:
+            avail = "\n".join(
+                f"• <code>#{b['slot']}</code> "
+                f"{'@' + html.escape(b['username']) if b['username'] else '(unknown)'}"
+                for b in active_bots
+            )
+            await update.message.reply_text(
+                f"❌ Bot <code>{html.escape(args[0])}</code> not found or not active.\n\n"
+                f"<b>Active bots:</b>\n{avail}\n\n"
+                "Usage: <code>/post</code> (this bot) or <code>/post &lt;slot|@bot&gt;</code>",
+                parse_mode='HTML',
+            )
+            return ConversationHandler.END
+    else:
+        target = next((b for b in active_bots if b["token"] == cur_tok), active_bots[0] if active_bots else None)
+
+    if target is None:
+        await update.message.reply_text("⚠️ No active bot available to post from.")
+        return ConversationHandler.END
+
+    audience = await get_users_for_bot(target["username"]) if target["username"] else []
+    bot_disp = f"@{target['username']}" if target["username"] else f"Slot #{target['slot']}"
+
+    if not audience:
+        await update.message.reply_text(
+            f"⚠️ No recorded users have started <b>{html.escape(bot_disp)}</b> yet.\n"
+            "Users are recorded automatically as soon as they press /start or tap a button in that bot.",
+            parse_mode='HTML',
+        )
+        return ConversationHandler.END
+
+    context.user_data["post_target"] = {
+        "slot": target["slot"],
+        "token": target["token"],
+        "username": target["username"],
+    }
+    await update.message.reply_text(
+        f"📌 <b>Single-Bot Post Mode — {html.escape(bot_disp)} (Slot #{target['slot']})</b>\n\n"
+        f"👥 Audience: <b>{len(audience)}</b> user(s) who started {html.escape(bot_disp)}\n"
+        f"⚡ Rate limit: <b>{BROADCAST_RATE_PER_SEC} users/sec</b>\n\n"
+        f"Send the <b>text, photo, video, or media</b> to post <b>ONLY</b> in {html.escape(bot_disp)}.\n"
+        "Send /cancel to abort.",
+        parse_mode='HTML',
+    )
+    return _POST_WAITING
+
+
 async def admin_broadcast_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Cancel the broadcast conversation."""
-    await update.message.reply_text("❌ Broadcast cancelled.")
+    """Cancel the /broadcast or /post conversation."""
+    context.user_data.pop("post_target", None)
+    await update.message.reply_text("❌ Broadcast / post cancelled.")
+    return ConversationHandler.END
+
+
+async def handle_post_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin-only: send a single-bot post strictly to users who started the target bot."""
+    if not _is_admin(update.effective_user.id):
+        return ConversationHandler.END
+
+    message = update.message
+    target_meta = context.user_data.pop("post_target", None)
+    active_bots = _get_active_broadcast_bots(context)
+    cur_tok = _get_bot_token(context)
+
+    if target_meta:
+        target = next((b for b in active_bots if b["token"] == target_meta["token"]), None)
+    else:
+        target = next((b for b in active_bots if b["token"] == cur_tok), None)
+
+    if target is None:
+        await message.reply_text("⚠️ Target bot is no longer active. Please try /post again.")
+        return ConversationHandler.END
+
+    bot_disp = f"@{target['username']}" if target["username"] else f"Slot #{target['slot']}"
+    user_ids = await get_users_for_bot(target["username"]) if target["username"] else []
+    total = len(user_ids)
+    if not total:
+        await message.reply_text(
+            f"⚠️ No recorded users have started <b>{html.escape(bot_disp)}</b>.",
+            parse_mode='HTML',
+        )
+        return ConversationHandler.END
+
+    ts = int(_now_utc().timestamp())
+    rnd = random.randint(1000, 9999)
+    bc_id = f"post_{ts}_{rnd}"
+    bc_label = (_now_utc() + _IST_OFFSET).strftime('%d %b %I:%M %p')
+    t_start = _time.monotonic()
+    src_uname = _get_bot_username(context)
+    src_disp = f"@{src_uname}" if src_uname else f"tok={cur_tok[:8]}"
+
+    status_msg = await message.reply_text(
+        f"⏳ Posting <b>{html.escape(bc_label)}</b> in <b>{html.escape(bot_disp)}</b> "
+        f"to <b>{total}</b> user(s) ({BROADCAST_RATE_PER_SEC}/sec)…",
+        parse_mode='HTML',
+    )
+
+    payload = _BroadcastPayload(message, context.bot, cur_tok)
+    msg_kind = payload.media_kind or ("text" if payload.text is not None else "other")
+    logger.info(
+        "📌 [Post %s] START label='%s' from=%s target=%s (slot=%d) kind=%s users=%d rate=%d/s",
+        bc_id, bc_label, src_disp, bot_disp, target["slot"], msg_kind, total, BROADCAST_RATE_PER_SEC,
+    )
+    deliveries: list[tuple[str, int, int]] = []
+    sent = 0
+    failed = 0
+    deactivated: list[int] = []
+    cross_bot_warning: str | None = None
+
+    for uid in user_ids:
+        try:
+            sent_msg = await _call_bot_with_rate_limit(
+                target["token"],
+                lambda uid=uid: payload.send_via(target, uid),
+                log_label=f"Post {bc_id} {bot_disp}",
+            )
+            deliveries.append((target["token"], uid, sent_msg.message_id))
+            sent += 1
+            if sent % 25 == 0:
+                logger.info(
+                    "📌 [Post %s] PROGRESS %s sent=%d/%d failed=%d",
+                    bc_id, bot_disp, sent, total, failed,
+                )
+        except _CrossBotUnsupportedError as exc:
+            cross_bot_warning = str(exc)
+            failed += total - sent - len(deactivated)
+            logger.warning("⚠️ [Post %s] UNSUPPORTED cross-bot media for %s: %s", bc_id, bot_disp, exc)
+            break
+        except Exception as exc:
+            failed += 1
+            kind = _classify_delivery_error(exc)
+            if kind == "deactivated":
+                deactivated.append(uid)
+            logger.info("⚠️ [Post %s] %s uid=%d failed (%s): %s", bc_id, bot_disp, uid, kind, exc)
+
+    if deactivated:
+        batch_remove_users(deactivated)
+
+    elapsed = _time.monotonic() - t_start
+    logger.info(
+        "✅ [Post %s] DONE label='%s' target=%s sent=%d failed=%d deactivated_removed=%d elapsed=%.2fs%s",
+        bc_id, bc_label, bot_disp, sent, failed, len(deactivated), elapsed,
+        f" warning='{cross_bot_warning}'" if cross_bot_warning else "",
+    )
+
+    _store_broadcast_history(bc_id, {
+        "deliveries": deliveries,
+        "ids": {},
+        "label": bc_label,
+        "sent": sent,
+        "bot_token": cur_tok,
+        "target_token": target["token"],
+        "mode": "single",
+        "scope_label": bot_disp,
+    })
+
+    warn_line = f"\n⚠️ {html.escape(cross_bot_warning)}\n" if cross_bot_warning else ""
+    delete_btn = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🗑️ Delete This Post", callback_data=f'admin_delete_bc_{bc_id}')]
+    ])
+    await status_msg.edit_text(
+        f"✅ <b>Post ‘{html.escape(bc_label)}’ Complete ({html.escape(bot_disp)})!</b>\n\n"
+        f"  📬 Sent: <code>{sent}</code>\n"
+        f"  ❌ Failed: <code>{failed}</code>\n"
+        f"  🔕 Removed deactivated: <code>{len(deactivated)}</code>\n"
+        f"  ⚡ Rate limit: <code>{BROADCAST_RATE_PER_SEC} users/sec</code>\n"
+        f"{warn_line}\n"
+        f"<i>Post ID: <code>{bc_id}</code></i>\n"
+        "Tap below to delete this post from all chats where it was sent.",
+        parse_mode='HTML',
+        reply_markup=delete_btn,
+    )
     return ConversationHandler.END
 
 
 async def handle_broadcast_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin-only: step 2 — receive the message and forward to all users."""
+    """Admin-only: broadcast via EVERY active bot each user has started (10 users/sec/bot).
+
+    - Users who started Bot 1 and Bot 5 receive the broadcast in BOTH Bot 1 and Bot 5.
+    - Users who started Bot 5 only (not Bot 1) receive it in Bot 5.
+    - Legacy users with no recorded bot_user_starts rows are probed on all active bots,
+      and each reachable bot is saved for future broadcasts.
+    """
     if not _is_admin(update.effective_user.id):
         return ConversationHandler.END
 
-    message  = update.message
-    user_ids = get_all_user_ids()
-    total    = len(user_ids)
+    message = update.message
+    cur_tok = _get_bot_token(context)
+    active_bots = _get_active_broadcast_bots(context)
+    if not active_bots:
+        await message.reply_text("⚠️ No active bots available to broadcast from.")
+        return ConversationHandler.END
 
-    if not total:
+    bots_by_key = {b["key"]: b for b in active_bots if b["key"]}
+    bot_by_token: dict[str, dict] = {b["token"]: b for b in active_bots}
+
+    routes = await get_user_bot_routes()
+    all_uids = list(dict.fromkeys(list(routes.keys()) + get_all_user_ids()))
+    total_users = len(all_uids)
+    if not total_users:
         await message.reply_text("⚠️ No users in database to broadcast to.")
         return ConversationHandler.END
 
-    # Generate a unique broadcast ID and a human-readable label
-    ts         = int(_now_utc().timestamp())
-    rnd        = random.randint(1000, 9999)
-    bc_id      = f"bc_{ts}_{rnd}"
-    bc_label   = (_now_utc() + _IST_OFFSET).strftime('%d %b %I:%M %p')
+    # Build per-bot target buckets: every user is added to ALL active bots they started.
+    # Users with no active recorded bot yet (legacy) are probed on all active bots.
+    buckets: dict[str, list[tuple[int, bool]]] = {b["token"]: [] for b in active_bots}
+    legacy_uids: set[int] = set()
+
+    for uid in all_uids:
+        known_keys = routes.get(uid, [])
+        matched: list[dict] = []
+        for k in known_keys:
+            entry = bots_by_key.get(k)
+            if entry is not None and entry not in matched:
+                matched.append(entry)
+        if matched:
+            for entry in matched:
+                buckets[entry["token"]].append((uid, False))
+        else:
+            legacy_uids.add(uid)
+            for entry in active_bots:
+                buckets[entry["token"]].append((uid, True))
+
+    total_targets = sum(len(v) for v in buckets.values())
+    ts = int(_now_utc().timestamp())
+    rnd = random.randint(1000, 9999)
+    bc_id = f"bc_{ts}_{rnd}"
+    bc_label = (_now_utc() + _IST_OFFSET).strftime('%d %b %I:%M %p')
+    t_start = _time.monotonic()
+    src_uname = _get_bot_username(context)
+    src_disp = f"@{src_uname}" if src_uname else f"tok={cur_tok[:8]}"
 
     status_msg = await message.reply_text(
-        f"⏳ Broadcasting *#{bc_label}* to *{total}* users… Please wait.",
-        parse_mode='Markdown'
+        f"⏳ Broadcasting <b>{html.escape(bc_label)}</b> to <b>{total_users}</b> user(s) "
+        f"across <b>{len(active_bots)}</b> bot(s) ({BROADCAST_RATE_PER_SEC} users/sec per bot)…",
+        parse_mode='HTML',
     )
 
-    # Evict oldest entry if history is full
-    if len(_broadcast_history) >= _MAX_BROADCAST_HISTORY:
-        oldest_key = next(iter(_broadcast_history))
-        del _broadcast_history[oldest_key]
+    payload = _BroadcastPayload(message, context.bot, cur_tok)
+    msg_kind = payload.media_kind or ("text" if payload.text is not None else "other")
+    deliveries: list[tuple[str, int, int]] = []
+    sent_by_bot: dict[str, int] = {}
+    failed_by_bot: dict[str, int] = {}
+    reached_uids: set[int] = set()
+    legacy_deactivated: set[int] = set()
+    sent = 0
+    failed = 0
+    deactivated: list[int] = []
+    blocked_single: list[int] = []
+    cross_bot_warning: str | None = None
+    is_single_bot = len(active_bots) <= 1
 
-    _broadcast_history[bc_id] = {
-        'ids': {},
-        'label': bc_label,
-        'sent': 0,
-        'bot_token': _get_bot_token(context),
-    }
+    def _bot_label(entry: dict) -> str:
+        return f"@{entry['username']}" if entry["username"] else f"Slot #{entry['slot']}"
 
-    sent    = 0
-    failed  = 0
-    blocked = []
+    queue_summary = ", ".join(
+        f"{_bot_label(bot_by_token[btok])}={len(items)}"
+        for btok, items in buckets.items()
+        if items
+    ) or "none"
+    logger.info(
+        "📣 [Broadcast %s] START label='%s' from=%s kind=%s bots=%d unique_users=%d legacy=%d queued_deliveries=%d rate=%d/s/bot [%s]",
+        bc_id, bc_label, src_disp, msg_kind, len(active_bots), total_users, len(legacy_uids),
+        total_targets, BROADCAST_RATE_PER_SEC, queue_summary,
+    )
 
-    for uid in user_ids:
-        try:
-            sent_msg = await context.bot.copy_message(
-                chat_id=uid,
-                from_chat_id=message.chat_id,
-                message_id=message.message_id
-            )
-            _broadcast_history[bc_id]['ids'][uid] = sent_msg.message_id
-            sent += 1
-            await asyncio.sleep(0.05)   # 20 msg/sec — safely under Telegram limit
-        except Exception as e:
+    async def _run_bucket(bot_tok: str, items: list[tuple[int, bool]]) -> None:
+        nonlocal sent, failed, cross_bot_warning
+        entry = bot_by_token[bot_tok]
+        lbl = _bot_label(entry)
+        b_sent = 0
+        b_failed = 0
+        b_t0 = _time.monotonic()
+        for uid, is_legacy in items:
+            try:
+                sent_msg = await _call_bot_with_rate_limit(
+                    bot_tok,
+                    lambda entry=entry, uid=uid: payload.send_via(entry, uid),
+                    log_label=f"Broadcast {bc_id} {lbl}",
+                )
+                deliveries.append((bot_tok, uid, sent_msg.message_id))
+                sent += 1
+                b_sent += 1
+                reached_uids.add(uid)
+                sent_by_bot[lbl] = sent_by_bot.get(lbl, 0) + 1
+                if b_sent % 25 == 0:
+                    logger.info(
+                        "📣 [Broadcast %s] PROGRESS %s sent=%d/%d failed=%d",
+                        bc_id, lbl, b_sent, len(items), b_failed,
+                    )
+                if is_legacy and entry["username"]:
+                    await record_user_bot_reachable(uid, entry["username"])
+                    logger.info(
+                        "🔗 [Broadcast %s] Mapped legacy uid=%d -> %s",
+                        bc_id, uid, lbl,
+                    )
+            except _CrossBotUnsupportedError as exc:
+                cross_bot_warning = str(exc)
+                if not is_legacy:
+                    failed += 1
+                    b_failed += 1
+                logger.warning("⚠️ [Broadcast %s] %s UNSUPPORTED cross-bot media uid=%d: %s", bc_id, lbl, uid, exc)
+            except Exception as exc:
+                kind = _classify_delivery_error(exc)
+                if kind == "deactivated":
+                    if is_legacy:
+                        legacy_deactivated.add(uid)
+                    else:
+                        failed += 1
+                        b_failed += 1
+                    deactivated.append(uid)
+                    logger.info("🔕 [Broadcast %s] %s uid=%d deactivated", bc_id, lbl, uid)
+                elif is_legacy and kind == "unreachable":
+                    # Legacy probe on a bot this user never started — don't count as failure
+                    continue
+                else:
+                    failed += 1
+                    b_failed += 1
+                    if is_single_bot and "blocked by the user" in str(exc).lower():
+                        blocked_single.append(uid)
+                    logger.info("⚠️ [Broadcast %s] %s uid=%d failed (%s): %s", bc_id, lbl, uid, kind, exc)
+
+        failed_by_bot[lbl] = b_failed
+        logger.info(
+            "🤖 [Broadcast %s] BOT DONE %s sent=%d failed=%d queued=%d elapsed=%.2fs",
+            bc_id, lbl, b_sent, b_failed, len(items), _time.monotonic() - b_t0,
+        )
+
+    # Run all bots in parallel; each bot is strictly paced at <= 10 users/sec
+    await asyncio.gather(
+        *[
+            _run_bucket(btok, items)
+            for btok, items in buckets.items()
+            if items
+        ]
+    )
+
+    # Count legacy users who weren't reachable via ANY active bot once
+    for uid in legacy_uids:
+        if uid not in reached_uids:
             failed += 1
-            err_low = str(e).lower()
-            # Only purge globally deactivated accounts (or single-bot blocks)
-            if "user is deactivated" in err_low or (
-                "blocked by the user" in err_low and (_fleet_manager is None or len(_fleet_manager.slots) <= 1)
-            ):
-                blocked.append(uid)
 
-    _broadcast_history[bc_id]['sent'] = sent
+    to_remove = list(dict.fromkeys(deactivated + blocked_single))
+    if to_remove:
+        batch_remove_users(to_remove)
 
-    if blocked:
-        batch_remove_users(blocked)
+    total_elapsed = _time.monotonic() - t_start
+    per_bot_log = ", ".join(
+        f"{blbl}=sent:{sent_by_bot.get(blbl, 0)}/fail:{failed_by_bot.get(blbl, 0)}"
+        for blbl in dict.fromkeys(list(sent_by_bot.keys()) + list(failed_by_bot.keys()))
+    ) or "none"
+    logger.info(
+        "✅ [Broadcast %s] DONE label='%s' messages_sent=%d unique_users=%d failed=%d removed=%d elapsed=%.2fs [%s]%s",
+        bc_id, bc_label, sent, len(reached_uids), failed, len(to_remove), total_elapsed, per_bot_log,
+        f" warning='{cross_bot_warning}'" if cross_bot_warning else "",
+    )
 
-    # Each broadcast gets its OWN delete button embedding the broadcast ID
+    _store_broadcast_history(bc_id, {
+        "deliveries": deliveries,
+        "ids": {},
+        "label": bc_label,
+        "sent": sent,
+        "bot_token": cur_tok,
+        "mode": "all",
+        "scope_label": "All Bots",
+    })
+
+    breakdown_lines = "\n".join(
+        f"    • {html.escape(blbl)}: <code>{cnt}</code>"
+        for blbl, cnt in sent_by_bot.items()
+    )
+    breakdown_block = f"\n{breakdown_lines}" if breakdown_lines else ""
+    warn_line = f"\n⚠️ {html.escape(cross_bot_warning)}\n" if cross_bot_warning else ""
+
     delete_btn = InlineKeyboardMarkup([
         [InlineKeyboardButton("🗑️ Delete This Broadcast", callback_data=f'admin_delete_bc_{bc_id}')]
     ])
     await status_msg.edit_text(
-        f"✅ *Broadcast \u2018{bc_label}\u2019 Complete!*\n\n"
-        f"  📬 Sent: `{sent}`\n"
-        f"  ❌ Failed: `{failed}`\n"
-        f"  🔕 Removed blocked: `{len(blocked)}`\n\n"
-        f"_Broadcast ID: `{bc_id}`_\n"
-        f"Tap below to delete *this* broadcast from all chats.",
-        parse_mode='Markdown',
-        reply_markup=delete_btn
+        f"✅ <b>Broadcast ‘{html.escape(bc_label)}’ Complete!</b>\n\n"
+        f"  📬 Messages Sent: <code>{sent}</code> (unique users: <code>{len(reached_uids)}</code>){breakdown_block}\n"
+        f"  ❌ Failed: <code>{failed}</code>\n"
+        f"  🔕 Removed deactivated/blocked: <code>{len(to_remove)}</code>\n"
+        f"  ⚡ Rate limit: <code>{BROADCAST_RATE_PER_SEC} users/sec per bot</code>\n"
+        f"{warn_line}\n"
+        f"<i>Broadcast ID: <code>{bc_id}</code></i>\n"
+        "Tap below to delete <b>this</b> broadcast from all bots &amp; chats.",
+        parse_mode='HTML',
+        reply_markup=delete_btn,
     )
     return ConversationHandler.END
 
 
 async def admin_delete_broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin-only: delete a specific broadcast by ID (inline button or /deletebroadcast).
-
-    Inline button (callback_data = 'admin_delete_bc_{bc_id}'):
-        Deletes the exact broadcast whose ID is embedded in the button.
-
-    /deletebroadcast command:
-        Lists all stored broadcasts with individual Delete buttons so admin
-        can pick which one to delete.
-    """
+    """Admin-only: delete a specific broadcast/post using the exact bot that sent each message."""
 
     # ── INLINE BUTTON PATH ──
     if update.callback_query:
@@ -2335,47 +2972,87 @@ async def admin_delete_broadcast_command(update: Update, context: ContextTypes.D
             await query.answer("⛔ Not authorized.", show_alert=True)
             return
 
-        # Extract broadcast ID from callback data: 'admin_delete_bc_{bc_id}'
         bc_id = query.data.replace('admin_delete_bc_', '', 1)
-        bc    = _broadcast_history.get(bc_id)
-
+        bc = _broadcast_history.get(bc_id)
         if not bc:
             await query.message.edit_text(
-                "⚠️ This broadcast is no longer in memory (bot may have restarted)."
+                "⚠️ This broadcast/post is no longer in memory (bot may have restarted)."
             )
             return
 
-        bc_label  = bc['label']
-        ids_map   = bc['ids']
+        bc_label = bc['label']
+        cur_tok = _get_bot_token(context)
+        deliveries: list[tuple[str, int, int]] = list(bc.get('deliveries') or [])
+        if not deliveries and bc.get('ids'):
+            legacy_tok = bc.get('bot_token') or cur_tok
+            deliveries = [(legacy_tok, uid, mid) for uid, mid in bc['ids'].items()]
 
-        # Update button to show progress
+        bots_by_token = {b["token"]: b["bot"] for b in _get_active_broadcast_bots(context)}
+        if cur_tok and getattr(context, "bot", None) is not None:
+            bots_by_token.setdefault(cur_tok, context.bot)
+
         try:
             await query.message.edit_text(
-                f"⏳ Deleting broadcast \u2018*{bc_label}*\u2019 from `{len(ids_map)}` chats…",
-                parse_mode='Markdown'
+                f"⏳ Deleting ‘<b>{html.escape(bc_label)}</b>’ from <code>{len(deliveries)}</code> chats "
+                f"({BROADCAST_RATE_PER_SEC}/sec per bot)…",
+                parse_mode='HTML',
             )
         except Exception:
             pass
 
-        deleted = 0
-        failed  = 0
-        for uid, msg_id in list(ids_map.items()):
-            try:
-                await context.bot.delete_message(chat_id=uid, message_id=msg_id)
-                deleted += 1
-                await asyncio.sleep(0.05)
-            except Exception:
-                failed += 1
+        by_bot: dict[str, list[tuple[int, int]]] = {}
+        for tok, uid, mid in deliveries:
+            by_bot.setdefault(tok, []).append((uid, mid))
 
-        # Remove from history
+        t_del_start = _time.monotonic()
+        logger.info(
+            "🗑️ [DeleteBroadcast %s] START label='%s' messages=%d bots=%d rate=%d/s/bot",
+            bc_id, bc_label, len(deliveries), len(by_bot), BROADCAST_RATE_PER_SEC,
+        )
+
+        deleted = 0
+        failed = 0
+
+        async def _delete_bucket(tok: str, items: list[tuple[int, int]]) -> None:
+            nonlocal deleted, failed
+            bot_obj = bots_by_token.get(tok)
+            bot_lbl = getattr(bot_obj, "username", None) or f"tok={tok[:8]}"
+            if bot_obj is None:
+                failed += len(items)
+                logger.warning("⚠️ [DeleteBroadcast %s] Bot %s offline — skipped %d message(s)", bc_id, bot_lbl, len(items))
+                return
+            b_del = 0
+            b_fail = 0
+            for uid, mid in items:
+                try:
+                    await _call_bot_with_rate_limit(
+                        tok,
+                        lambda bot_obj=bot_obj, uid=uid, mid=mid: bot_obj.delete_message(chat_id=uid, message_id=mid),
+                        log_label=f"DeleteBroadcast {bc_id} @{bot_lbl}",
+                    )
+                    deleted += 1
+                    b_del += 1
+                except Exception:
+                    failed += 1
+                    b_fail += 1
+            logger.info(
+                "🗑️ [DeleteBroadcast %s] BOT DONE %s deleted=%d failed=%d",
+                bc_id, bot_lbl, b_del, b_fail,
+            )
+
+        await asyncio.gather(*[_delete_bucket(tok, items) for tok, items in by_bot.items()])
         _broadcast_history.pop(bc_id, None)
+        logger.info(
+            "✅ [DeleteBroadcast %s] DONE label='%s' deleted=%d failed=%d elapsed=%.2fs",
+            bc_id, bc_label, deleted, failed, _time.monotonic() - t_del_start,
+        )
 
         try:
             await query.message.edit_text(
-                f"✅ *Broadcast \u2018{bc_label}\u2019 Deleted!*\n\n"
-                f"  🗑️ Deleted from: `{deleted}` chats\n"
-                f"  ⚠️ Could not delete: `{failed}` (already gone or expired)",
-                parse_mode='Markdown'
+                f"✅ <b>Broadcast ‘{html.escape(bc_label)}’ Deleted!</b>\n\n"
+                f"  🗑️ Deleted from: <code>{deleted}</code> chats\n"
+                f"  ⚠️ Could not delete: <code>{failed}</code> (already gone, expired, or bot offline)",
+                parse_mode='HTML',
             )
         except Exception:
             pass
@@ -2390,34 +3067,39 @@ async def admin_delete_broadcast_command(update: Update, context: ContextTypes.D
     matching_bcs = [
         (bc_id, bc)
         for bc_id, bc in list(_broadcast_history.items())
-        if not bc.get('bot_token') or bc.get('bot_token') == cur_tok
+        if (
+            bc.get('mode') == 'all'
+            or not bc.get('bot_token')
+            or bc.get('bot_token') == cur_tok
+            or bc.get('target_token') == cur_tok
+        )
     ]
 
     if not matching_bcs:
         await update.message.reply_text(
-            "⚠️ No broadcasts in history for this bot.\n"
-            "Send a broadcast first using /broadcast."
+            "⚠️ No broadcasts or posts in history for this bot.\n"
+            "Send one first using /broadcast or /post."
         )
         return
 
-    # Build a list showing every stored broadcast for this bot with its own Delete button
-    text = "🗑️ *Select a broadcast to delete:*\n\n"
+    text = "🗑️ <b>Select a broadcast or post to delete:</b>\n\n"
     keyboard = []
     for bc_id, bc in matching_bcs:
         label = bc.get('label', bc_id)
-        sent  = bc.get('sent', len(bc['ids']))
-        text += f"  • *{label}* — {sent} users\n"
+        scope = bc.get('scope_label', 'All Bots' if bc.get('mode') == 'all' else 'This Bot')
+        sent = bc.get('sent', len(bc.get('deliveries') or bc.get('ids') or []))
+        text += f"  • <b>{html.escape(label)}</b> [{html.escape(scope)}] — <code>{sent}</code> users\n"
         keyboard.append([
             InlineKeyboardButton(
-                f"🗑️ Delete \u2018{label}\u2019",
+                f"🗑️ Delete ‘{label}’ ({scope})",
                 callback_data=f'admin_delete_bc_{bc_id}'
             )
         ])
 
     await update.message.reply_text(
         text,
-        parse_mode='Markdown',
-        reply_markup=InlineKeyboardMarkup(keyboard)
+        parse_mode='HTML',
+        reply_markup=InlineKeyboardMarkup(keyboard),
     )
 
 
@@ -2440,17 +3122,28 @@ def _register_bot_handlers(application: Application, fleet_manager: BotFleetMana
     application.add_handler(CommandHandler("adminhelp", admin_help_command))
 
     broadcast_conv = ConversationHandler(
-        entry_points=[CommandHandler("broadcast", admin_broadcast_command)],
+        entry_points=[
+            CommandHandler("broadcast", admin_broadcast_command),
+            CommandHandler("post", admin_post_command),
+            CommandHandler("botpost", admin_post_command),
+        ],
         states={
             _BROADCAST_WAITING: [
                 MessageHandler(
                     filters.ALL & ~filters.COMMAND & filters.User(user_id=ADMIN_USER_ID),
                     handle_broadcast_message
                 )
-            ]
+            ],
+            _POST_WAITING: [
+                MessageHandler(
+                    filters.ALL & ~filters.COMMAND & filters.User(user_id=ADMIN_USER_ID),
+                    handle_post_message
+                )
+            ],
         },
         fallbacks=[CommandHandler("cancel", admin_broadcast_cancel)],
         per_user=True,
+        allow_reentry=True,
     )
     application.add_handler(broadcast_conv, group=-1)
 
