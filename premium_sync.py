@@ -866,7 +866,7 @@ async def _write_user_to_shared_db(
                     username    = COALESCE(excluded.username, shared_users.username),
                     first_name  = excluded.first_name,
                     started_bot = CASE
-                        WHEN excluded.started_bot != '' THEN excluded.started_bot
+                        WHEN shared_users.started_bot = '' AND excluded.started_bot != '' THEN excluded.started_bot
                         ELSE shared_users.started_bot
                     END,
                     last_seen   = excluded.last_seen,
@@ -979,6 +979,60 @@ async def get_recent_shared_users(limit: int = 25) -> tuple[int, int, list[dict]
     except Exception as e:
         print(f"⚠️ [SharedSync] get_recent_shared_users error: {e}")
         return 0, 0, []
+
+
+async def get_bot_user_counts(bot_usernames: Optional[list[str]] = None) -> dict[str, int]:
+    """Return {bot_username_lower: distinct_user_count} across bot_user_starts + shared_users.
+
+    Keys are normalized to lowercase with leading '@' (e.g. '@videos69_b8_bot').
+    When bot_usernames is provided, every requested bot is guaranteed to appear in the
+    returned dict (with 0 if no users have started it yet).
+    """
+    counts: dict[str, int] = {}
+    if bot_usernames:
+        for b in bot_usernames:
+            bkey = _format_bot_username(b).lower()
+            if bkey:
+                counts[bkey] = 0
+
+    if not _db_ready:
+        await init_premium_sync()
+    if not _db_ready:
+        return counts
+
+    try:
+        db = await _open_db()
+        async with db.execute(
+            """
+            SELECT
+                CASE
+                    WHEN SUBSTR(TRIM(bot_raw), 1, 1) = '@' THEN LOWER(TRIM(bot_raw))
+                    ELSE '@' || LOWER(TRIM(bot_raw))
+                END AS bot_key,
+                COUNT(DISTINCT user_id) AS cnt
+            FROM (
+                SELECT user_id, bot_username AS bot_raw
+                FROM bot_user_starts
+                WHERE TRIM(COALESCE(bot_username, '')) != ''
+                UNION
+                SELECT user_id, started_bot AS bot_raw
+                FROM shared_users
+                WHERE TRIM(COALESCE(started_bot, '')) != ''
+            )
+            GROUP BY bot_key
+            """
+        ) as cur:
+            async for row in cur:
+                bkey = str(row[0] or "").strip().lower()
+                cnt = int(row[1] or 0)
+                if not bkey:
+                    continue
+                if bot_usernames is None or bkey in counts:
+                    counts[bkey] = cnt
+        await db.close()
+    except Exception as e:
+        print(f"⚠️ [SharedSync] get_bot_user_counts error: {e}")
+    return counts
 
 
 async def get_users_for_bot(bot_username: str) -> list[int]:

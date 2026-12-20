@@ -2,6 +2,7 @@ import os
 import html
 import io
 import random
+import re
 import json
 import subprocess
 import sys
@@ -9,12 +10,13 @@ import logging
 import time as _time
 import traceback
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from dotenv import load_dotenv, dotenv_values
 
 # ── Force unbuffered output (essential for nohup to capture print() in real-time)
 sys.stdout.reconfigure(line_buffering=True)
 sys.stderr.reconfigure(line_buffering=True)
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardRemove
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardRemove, MessageEntity
 from telegram.error import RetryAfter
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
@@ -52,6 +54,7 @@ from premium_sync import (
     # Central users sync (zero-load username tracking in premium_shared.db)
     record_user_bot_start,
     record_user_bot_reachable,
+    get_bot_user_counts,
     get_users_for_bot,
     get_user_bot_routes,
     sync_user_action_fast,
@@ -60,7 +63,40 @@ from premium_sync import (
     flush_shared_users_batch,
     delete_shared_users_batch,
 )
-from bot_fleet import load_bot_configs, BotFleetManager
+from bot_fleet import (
+    load_bot_configs,
+    BotFleetManager,
+    is_broadcast_only_bot_username,
+    send_admin_bot_alert,
+)
+from ad_booking_db import (
+    BROADCAST_TTL_HOURS,
+    AD_SLOT_DURATION_HOURS,
+    init_ad_booking_db,
+    format_ist,
+    save_broadcast_record,
+    get_active_broadcast_records,
+    get_broadcast_record_with_deliveries,
+    claim_due_broadcast_deletions,
+    mark_broadcast_deleted,
+    get_active_slot_bookings,
+    is_slot_available,
+    get_earliest_available_start_ist,
+    get_available_times_for_date_ist,
+    parse_custom_ist_datetime,
+    parse_phonepe_gift_card,
+    create_ad_booking,
+    get_ad_booking,
+    get_user_ad_bookings,
+    get_pending_and_upcoming_bookings,
+    set_ad_booking_admin_message,
+    approve_ad_booking,
+    reject_ad_booking,
+    claim_due_approved_bookings,
+    mark_ad_booking_live,
+    mark_ad_booking_completed,
+    mark_ad_booking_failed,
+)
 
 # ── Logging setup ─────────────────────────────────────────────────────────────
 # Use absolute path so bot.log and .env ALWAYS resolve next to the script, not the CWD.
@@ -142,6 +178,14 @@ _MAX_BROADCAST_HISTORY = 20          # keep last 20 broadcasts in memory
 # ConversationHandler states for /broadcast (all bots) and /post (single bot)
 _BROADCAST_WAITING = 1
 _POST_WAITING = 2
+# ConversationHandler states for self-serve Ad Slot Booking on @Videos69_Broadcast_bot
+_AD_CHOOSE_PACKAGE = 10
+_AD_CHOOSE_DATE = 11
+_AD_CHOOSE_TIME = 12
+_AD_SEND_CONTENT = 13
+_AD_PAYMENT_DETAILS = 14
+PHONEPE_PAYMENT_VIDEO_URL = "https://youtube.com/shorts/bUX7lTCd4MY?si=WJtpSof6wW_D20wm"
+_ad_scheduler_task: asyncio.Task | None = None
 # Telegram allows ~30 msg/sec per bot token; cap at 10 users/sec per bot to stay safe.
 BROADCAST_RATE_PER_SEC = max(1, int(os.getenv("BROADCAST_RATE_PER_SEC", "10")))
 BROADCAST_MIN_INTERVAL = 1.0 / BROADCAST_RATE_PER_SEC  # 0.1s per user per bot
@@ -328,6 +372,107 @@ _users_dirty: set[int] = set()      # user_ids needing a DB write
 _fleet_manager: BotFleetManager | None = None
 _primary_bot_token: str = ""
 _last_daily_report_date: str = ""
+_legacy_cleanup_scheduled: bool = False
+
+# Promotion rate card configuration for broadcast-only bot (@Videos69_Broadcast_bot)
+DEFAULT_PROMO_RATE_CARD_BOTS = (
+    "Videos69_B8_bot",
+    "Videos69_B7_bot",
+    "Videos69_B6_bot",
+    "Videos69_A5_bot",
+    "Videos69_B4_bot",
+    "Videos69_D3_bot",
+)
+PROMO_ADMIN_BOT_USERNAME = (
+    os.getenv("PROMO_ADMIN_BOT_USERNAME", "videos69_Admin_Bot").strip().lstrip("@")
+    or "videos69_Admin_Bot"
+)
+
+
+def _get_promo_rate_card_bots() -> list[str]:
+    """Return ordered list of bot usernames (without '@') shown on the Promotion Rate Card."""
+    raw = str(os.getenv("PROMO_RATE_CARD_BOTS", "") or "").strip()
+    if raw:
+        parsed = [u.strip().lstrip("@") for u in re.split(r"[,;\s]+", raw) if u.strip()]
+        if parsed:
+            return parsed
+    return list(DEFAULT_PROMO_RATE_CARD_BOTS)
+
+
+def _is_broadcast_only_bot(context=None, slot=None, username: str | None = None) -> bool:
+    """Return True if the active bot / slot is a broadcast-only bot (e.g. @Videos69_Broadcast_bot)."""
+    if slot is not None and getattr(slot, "is_broadcast_only", False):
+        return True
+    if username and is_broadcast_only_bot_username(username):
+        return True
+    if context is not None:
+        tok = _get_bot_token(context)
+        if _fleet_manager and tok:
+            s = _fleet_manager.get_slot_by_token(tok)
+            if s is not None and getattr(s, "is_broadcast_only", False):
+                return True
+        uname = _get_bot_username(context)
+        if is_broadcast_only_bot_username(uname):
+            return True
+    return False
+
+
+def _calc_ten_percent_rupees(value: int) -> int:
+    """Return 10% of value rounded to nearest whole rupee (min ₹1 for positive values)."""
+    if value <= 0:
+        return 0
+    return max(1, int((value * 0.10) + 0.5))
+
+
+async def _build_promo_rate_card() -> tuple[str, InlineKeyboardMarkup]:
+    """Build the live Telegram Promotion Rate Card using real per-bot user counts from shared DB."""
+    promo_bots = _get_promo_rate_card_bots()
+    counts = await get_bot_user_counts(promo_bots)
+
+    bot_lines: list[str] = []
+    total_users = 0
+    for idx, uname in enumerate(promo_bots, start=1):
+        bkey = f"@{uname.lower()}"
+        user_cnt = int(counts.get(bkey, 0))
+        total_users += user_cnt
+        price = _calc_ten_percent_rupees(user_cnt)
+        bot_lines.append(
+            f"{idx}. @{html.escape(uname)} – <b>{user_cnt:,} users</b> | <b>₹{price:,}</b>"
+        )
+
+    combo_original = _calc_ten_percent_rupees(total_users)
+    combo_discounted = _calc_ten_percent_rupees(combo_original)  # 90% OFF = pay 10%
+
+    text = (
+        "🚀 <b>TELEGRAM PROMOTION RATE CARD</b>\n\n"
+        "📢 <b>Bot-wise Promotion (24 Hours)</b>\n\n"
+        + "\n".join(bot_lines)
+        + f"\n\n🔥 <b>ALL {len(promo_bots)} BOTS COMBO OFFER</b>\n\n"
+        + f"📬 <b>Total:</b> {total_users:,} users\n\n"
+        + f"<s>₹{combo_original:,}</s>  <b>₹{combo_discounted:,} ONLY!</b> (90% OFF) Limited time offer 🎉\n\n"
+        + "⏰ <b>Duration:</b> 24 Hours\n\n"
+        + f"📩 <b>Admin:</b> @{html.escape(PROMO_ADMIN_BOT_USERNAME)}"
+    )
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📅 Book Promotion Slot", callback_data="ad_book_start")],
+        [InlineKeyboardButton("📋 My Bookings", callback_data="ad_my_bookings")],
+        [InlineKeyboardButton("📩 Contact Admin for Promotion", url=f"https://t.me/{PROMO_ADMIN_BOT_USERNAME}")],
+    ])
+    return text, keyboard
+
+
+async def _send_promo_rate_card(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Send the live Telegram Promotion Rate Card on @Videos69_Broadcast_bot."""
+    msg = update.effective_message
+    if msg is None:
+        return
+    text, keyboard = await _build_promo_rate_card()
+    await msg.reply_text(
+        text,
+        parse_mode='HTML',
+        reply_markup=keyboard,
+        disable_web_page_preview=True,
+    )
 
 
 def _get_bot_token(context=None) -> str:
@@ -1159,6 +1304,8 @@ async def rate_limited_send_video(update: Update, context: ContextTypes.DEFAULT_
 
 async def send_random_video(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id=None, user_id=None):
     """Send a random video to the user"""
+    if _is_broadcast_only_bot(context):
+        return
     if chat_id is None:
         chat_id = update.effective_chat.id
     if user_id is None:
@@ -1306,6 +1453,11 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     add_user_to_file(user_id, first_name, username, bot_username=bot_uname)
     await record_user_bot_start(user_id, username, first_name, bot_username=bot_uname)
 
+    # Broadcast-only bot (@Videos69_Broadcast_bot): never serve videos; show live Promotion Rate Card
+    if _is_broadcast_only_bot(context):
+        await _send_promo_rate_card(update, context)
+        return
+
     # Check if user is a member of the mandatory channels
     all_joined, r1, r2, r3 = await check_channel_membership(context, user_id)
 
@@ -1361,6 +1513,10 @@ async def admin_botstatus_command(update: Update, context: ContextTypes.DEFAULT_
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /help command - Direct users to admin bot"""
+    if _is_broadcast_only_bot(context):
+        await _send_promo_rate_card(update, context)
+        return
+
     user = update.effective_user
     first_name = user.first_name or "there"
     
@@ -1418,6 +1574,17 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     user_id = update.effective_user.id
     message = update.message
+
+    if _is_broadcast_only_bot(context):
+        # Never double-reply to admin text or active ad-booking wizard messages
+        if (
+            _is_admin(user_id)
+            or context.user_data.get("_ad_booking_active")
+            or context.user_data.get("_ad_booking_handled_mid") == getattr(message, "message_id", None)
+        ):
+            return
+        await _send_promo_rate_card(update, context)
+        return
     if message.text == "\U0001f4ac Contact Us":
             # User clicked "Contact Us" button - show admin bot link
             first_name = update.effective_user.first_name or "there"
@@ -1451,6 +1618,19 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle button callbacks"""
     query = update.callback_query
     user_id = query.from_user.id
+
+    if (query.data or "").startswith(("ad_", "admin_delete_bc_")):
+        return
+
+    if _is_broadcast_only_bot(context):
+        try:
+            await query.answer(
+                "📢 This bot is for promotions & broadcasts only. Videos are not available here.",
+                show_alert=True,
+            )
+        except Exception:
+            pass
+        return
 
     # Answer the query immediately (Telegram requires this within 30s)
     # Skip for next_video — it handles its own answer (cooldown alert)
@@ -1838,6 +2018,7 @@ async def _init_shared_runtime():
     await init_db()
     start_flush_loop()
     await init_premium_sync()
+    await init_ad_booking_db()
 
     async with aiosqlite.connect("user_states.db") as db:
         await db.execute("PRAGMA journal_mode=WAL")
@@ -1878,6 +2059,8 @@ async def post_shutdown(application: Application | None = None):
     stop_flush_loop()              # user_states flush loop
     if _bot_users_flush_task and not _bot_users_flush_task.done():
         _bot_users_flush_task.cancel()
+    if _ad_scheduler_task and not _ad_scheduler_task.done():
+        _ad_scheduler_task.cancel()
     await asyncio.sleep(0.5)       # give both loops time to complete final flush
     await close_persistent_db()   # close user_states SQLite connection
     global _http_session, _users_persistent_db
@@ -1900,6 +2083,8 @@ async def handle_chat_member_update(update: Update, context: ContextTypes.DEFAUL
     this event immediately. We evict their _membership_cache entry so the next
     video request triggers a fresh API check and blocks them instantly.
     """
+    if _is_broadcast_only_bot(context):
+        return
     chat_member = update.chat_member
     if not chat_member:
         return
@@ -2213,11 +2398,12 @@ async def admin_help_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         "  /botstatus — Health status of all running bots\n"
         "  /videolikes — Like/dislike stats for all videos\n"
         "             (overall totals + top 5 & bottom 5)\n\n"
-        "📢 *Broadcasts & Per-Bot Posting*\n"
-        f"  /broadcast — Send to ALL bots each user started ({BROADCAST_RATE_PER_SEC}/sec per bot)\n"
+        "📢 *Broadcasts, Ads & Per-Bot Posting*\n"
+        f"  /broadcast — Send to ALL video bots each user started ({BROADCAST_RATE_PER_SEC}/sec, auto-deletes in {BROADCAST_TTL_HOURS}h)\n"
         "  /post — Post ONLY in the current bot (only users who started this bot)\n"
         "  /post `<slot|@bot>` — Post ONLY in a specific bot (e.g. `/post 5`)\n"
-        "  /deletebroadcast — Delete a previously sent broadcast or post\n\n"
+        "  /bookings — View & approve/reject user ad slot bookings\n"
+        "  /deletebroadcast — Delete an active broadcast/post early\n\n"
         "🧹 *Maintenance*\n"
         "  /cleanvideos — Delete overdue video messages\n"
         "               (stuck after bot restart)\n\n"
@@ -2269,8 +2455,11 @@ class _CrossBotUnsupportedError(Exception):
     """Raised when a broadcast message cannot be re-sent by a different bot."""
 
 
-def _get_active_broadcast_bots(context: ContextTypes.DEFAULT_TYPE) -> list[dict]:
-    """Return active fleet bots as dicts, always including context.bot."""
+def _get_active_broadcast_bots(
+    context: ContextTypes.DEFAULT_TYPE,
+    exclude_broadcast_only: bool = False,
+) -> list[dict]:
+    """Return active fleet bots as dicts, optionally excluding broadcast-only bots."""
     bots: list[dict] = []
     seen_tokens: set[str] = set()
     cur_tok = _get_bot_token(context)
@@ -2285,24 +2474,34 @@ def _get_active_broadcast_bots(context: ContextTypes.DEFAULT_TYPE) -> list[dict]
             if bot_obj is None:
                 continue
             uname = str(slot.username or slot.hint_username or getattr(bot_obj, "username", "") or "").strip().lstrip("@")
+            is_bc_only = bool(getattr(slot, "is_broadcast_only", False) or is_broadcast_only_bot_username(uname))
+            seen_tokens.add(slot.token)
+            if exclude_broadcast_only and is_bc_only:
+                continue
             bots.append({
                 "slot": int(slot.slot),
                 "token": slot.token,
                 "username": uname,
                 "key": f"@{uname.lower()}" if uname else "",
                 "bot": bot_obj,
+                "broadcast_only": is_bc_only,
             })
-            seen_tokens.add(slot.token)
 
     if cur_bot is not None and cur_tok not in seen_tokens:
         cur_slot = _fleet_manager.get_slot_by_token(cur_tok) if (_fleet_manager and cur_tok) else None
-        bots.insert(0, {
-            "slot": int(cur_slot.slot) if cur_slot else 1,
-            "token": cur_tok,
-            "username": cur_uname,
-            "key": f"@{cur_uname.lower()}" if cur_uname else "",
-            "bot": cur_bot,
-        })
+        is_bc_only = bool(
+            (cur_slot is not None and getattr(cur_slot, "is_broadcast_only", False))
+            or is_broadcast_only_bot_username(cur_uname)
+        )
+        if not (exclude_broadcast_only and is_bc_only):
+            bots.insert(0, {
+                "slot": int(cur_slot.slot) if cur_slot else 1,
+                "token": cur_tok,
+                "username": cur_uname,
+                "key": f"@{cur_uname.lower()}" if cur_uname else "",
+                "bot": cur_bot,
+                "broadcast_only": is_bc_only,
+            })
     return bots
 
 
@@ -2368,6 +2567,66 @@ class _BroadcastPayload:
         self._upload_locks: dict[str, asyncio.Lock] = {}
 
         self._detect_media()
+
+    def to_dict(self) -> dict:
+        """Serialize payload so scheduled ads survive bot restarts."""
+        return {
+            "from_chat_id": self.from_chat_id,
+            "message_id": self.message_id,
+            "text": self.text,
+            "entities": [e.to_dict() for e in self.entities] if self.entities else None,
+            "caption": self.caption,
+            "caption_entities": [e.to_dict() for e in self.caption_entities] if self.caption_entities else None,
+            "reply_markup": self.reply_markup.to_dict() if self.reply_markup is not None else None,
+            "has_spoiler": self.has_spoiler,
+            "media_kind": self.media_kind,
+            "file_id": getattr(self.file_obj, "file_id", None) if self.file_obj is not None else None,
+            "file_size": int(getattr(self.file_obj, "file_size", None) or 0) if self.file_obj is not None else 0,
+            "filename": self.filename,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict, source_bot, source_token: str) -> "_BroadcastPayload":
+        """Reconstruct a _BroadcastPayload from persisted JSON after restart."""
+        obj = cls.__new__(cls)
+        obj.message = None
+        obj.source_bot = source_bot
+        obj.source_token = source_token or ""
+        obj.from_chat_id = int(data.get("from_chat_id") or 0)
+        obj.message_id = int(data.get("message_id") or 0)
+        obj.text = data.get("text")
+
+        raw_ent = data.get("entities")
+        obj.entities = (
+            [MessageEntity.de_json(e, source_bot) for e in raw_ent if isinstance(e, dict)]
+            if raw_ent else None
+        )
+        obj.caption = data.get("caption")
+        raw_cap_ent = data.get("caption_entities")
+        obj.caption_entities = (
+            [MessageEntity.de_json(e, source_bot) for e in raw_cap_ent if isinstance(e, dict)]
+            if raw_cap_ent else None
+        )
+        raw_markup = data.get("reply_markup")
+        obj.reply_markup = (
+            InlineKeyboardMarkup.de_json(raw_markup, source_bot)
+            if isinstance(raw_markup, dict) else None
+        )
+        obj.has_spoiler = bool(data.get("has_spoiler", False))
+        obj.media_kind = data.get("media_kind")
+        fid = data.get("file_id")
+        obj.file_obj = (
+            SimpleNamespace(file_id=fid, file_size=int(data.get("file_size") or 0))
+            if (obj.media_kind and fid) else None
+        )
+        obj.filename = str(data.get("filename") or "")
+        obj._raw_bytes = None
+        obj._prepared = False
+        obj.cross_bot_error = None
+        obj._prep_lock = asyncio.Lock()
+        obj._file_ids = {}
+        obj._upload_locks = {}
+        return obj
 
     def _detect_media(self) -> None:
         msg = self.message
@@ -2538,19 +2797,24 @@ async def admin_broadcast_command(update: Update, context: ContextTypes.DEFAULT_
         return ConversationHandler.END
 
     context.user_data.pop("post_target", None)
-    active_bots = _get_active_broadcast_bots(context)
+    active_bots = _get_active_broadcast_bots(context, exclude_broadcast_only=True)
+    if not active_bots:
+        await update.message.reply_text(
+            "⚠️ No active video bots available to broadcast to. Make sure at least one video bot is online."
+        )
+        return ConversationHandler.END
     bot_list = ", ".join(
         f"@{html.escape(b['username'])}" if b["username"] else f"Slot #{b['slot']}"
         for b in active_bots
     )
     await update.message.reply_text(
         "📣 <b>All-Bots Broadcast Mode</b>\n\n"
-        f"🤖 Active bots ({len(active_bots)}): <code>{bot_list}</code>\n"
+        f"🤖 Active video bots ({len(active_bots)}): <code>{bot_list}</code>\n"
         f"⚡ Rate limit: <b>{BROADCAST_RATE_PER_SEC} users/sec per bot</b>\n"
-        "🔄 Sends via <b>every active bot each user has started</b> "
+        "🔄 Sends via <b>every active video bot each user has started</b> "
         "(e.g. if a user started Bot 1 &amp; Bot 5, they receive it in both).\n\n"
         "Send the message to broadcast (<b>text, photo, video, or media</b>).\n"
-        "<i>Tip: Use /post to post only in this bot.</i>\n"
+        "<i>Tip: Use /post &lt;slot|@bot&gt; to post only in one specific bot.</i>\n"
         "Send /cancel to abort.",
         parse_mode='HTML',
     )
@@ -2583,6 +2847,22 @@ async def admin_post_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
             )
             return ConversationHandler.END
     else:
+        if _is_broadcast_only_bot(context):
+            video_bots = [b for b in active_bots if not b.get("broadcast_only")]
+            avail = "\n".join(
+                f"• <code>#{b['slot']}</code> "
+                f"{'@' + html.escape(b['username']) if b['username'] else '(unknown)'}"
+                for b in video_bots
+            ) or "• <i>No active video bots online</i>"
+            cur_uname = _get_bot_username(context)
+            cur_disp = f"@{cur_uname}" if cur_uname else "This bot"
+            await update.message.reply_text(
+                f"📢 <b>{html.escape(cur_disp)}</b> is a broadcast-only bot.\n\n"
+                f"To post in one specific video bot, run <code>/post &lt;slot|@bot&gt;</code>:\n{avail}\n\n"
+                "Or use <code>/broadcast</code> to send across all active video bots.",
+                parse_mode='HTML',
+            )
+            return ConversationHandler.END
         target = next((b for b in active_bots if b["token"] == cur_tok), active_bots[0] if active_bots else None)
 
     if target is None:
@@ -2708,9 +2988,18 @@ async def handle_post_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         batch_remove_users(deactivated)
 
     elapsed = _time.monotonic() - t_start
+    delete_at = await save_broadcast_record(
+        bc_id=bc_id,
+        label=bc_label,
+        mode="single",
+        scope_label=bot_disp,
+        source_bot_token=cur_tok,
+        deliveries=deliveries,
+        ttl_hours=BROADCAST_TTL_HOURS,
+    )
     logger.info(
-        "✅ [Post %s] DONE label='%s' target=%s sent=%d failed=%d deactivated_removed=%d elapsed=%.2fs%s",
-        bc_id, bc_label, bot_disp, sent, failed, len(deactivated), elapsed,
+        "✅ [Post %s] DONE label='%s' target=%s sent=%d failed=%d deactivated_removed=%d elapsed=%.2fs auto_delete='%s'%s",
+        bc_id, bc_label, bot_disp, sent, failed, len(deactivated), elapsed, format_ist(delete_at),
         f" warning='{cross_bot_warning}'" if cross_bot_warning else "",
     )
 
@@ -2723,6 +3012,7 @@ async def handle_post_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         "target_token": target["token"],
         "mode": "single",
         "scope_label": bot_disp,
+        "delete_at": delete_at.isoformat(),
     })
 
     warn_line = f"\n⚠️ {html.escape(cross_bot_warning)}\n" if cross_bot_warning else ""
@@ -2735,9 +3025,10 @@ async def handle_post_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         f"  ❌ Failed: <code>{failed}</code>\n"
         f"  🔕 Removed deactivated: <code>{len(deactivated)}</code>\n"
         f"  ⚡ Rate limit: <code>{BROADCAST_RATE_PER_SEC} users/sec</code>\n"
+        f"  ⏰ Auto-delete: <b>{html.escape(format_ist(delete_at))}</b> ({BROADCAST_TTL_HOURS}h)\n"
         f"{warn_line}\n"
         f"<i>Post ID: <code>{bc_id}</code></i>\n"
-        "Tap below to delete this post from all chats where it was sent.",
+        "Tap below to delete this post early from all chats.",
         parse_mode='HTML',
         reply_markup=delete_btn,
     )
@@ -2757,9 +3048,9 @@ async def handle_broadcast_message(update: Update, context: ContextTypes.DEFAULT
 
     message = update.message
     cur_tok = _get_bot_token(context)
-    active_bots = _get_active_broadcast_bots(context)
+    active_bots = _get_active_broadcast_bots(context, exclude_broadcast_only=True)
     if not active_bots:
-        await message.reply_text("⚠️ No active bots available to broadcast from.")
+        await message.reply_text("⚠️ No active video bots available to broadcast to.")
         return ConversationHandler.END
 
     bots_by_key = {b["key"]: b for b in active_bots if b["key"]}
@@ -2767,20 +3058,25 @@ async def handle_broadcast_message(update: Update, context: ContextTypes.DEFAULT
 
     routes = await get_user_bot_routes()
     all_uids = list(dict.fromkeys(list(routes.keys()) + get_all_user_ids()))
-    total_users = len(all_uids)
-    if not total_users:
-        await message.reply_text("⚠️ No users in database to broadcast to.")
-        return ConversationHandler.END
 
-    # Build per-bot target buckets: every user is added to ALL active bots they started.
-    # Users with no active recorded bot yet (legacy) are probed on all active bots.
+    # Build per-bot target buckets: every user is added to ALL active video bots they started.
+    # Users who ONLY ever started a broadcast-only bot (e.g. @Videos69_Broadcast_bot) are skipped.
+    # Legacy users with no recorded bot yet are probed on all active video bots.
     buckets: dict[str, list[tuple[int, bool]]] = {b["token"]: [] for b in active_bots}
     legacy_uids: set[int] = set()
+    target_uids: list[int] = []
+    skipped_broadcast_only = 0
 
     for uid in all_uids:
         known_keys = routes.get(uid, [])
+        if known_keys and all(is_broadcast_only_bot_username(k) for k in known_keys):
+            skipped_broadcast_only += 1
+            continue
+        target_uids.append(uid)
         matched: list[dict] = []
         for k in known_keys:
+            if is_broadcast_only_bot_username(k):
+                continue
             entry = bots_by_key.get(k)
             if entry is not None and entry not in matched:
                 matched.append(entry)
@@ -2791,6 +3087,11 @@ async def handle_broadcast_message(update: Update, context: ContextTypes.DEFAULT
             legacy_uids.add(uid)
             for entry in active_bots:
                 buckets[entry["token"]].append((uid, True))
+
+    total_users = len(target_uids)
+    if not total_users:
+        await message.reply_text("⚠️ No video-bot users in database to broadcast to.")
+        return ConversationHandler.END
 
     total_targets = sum(len(v) for v in buckets.values())
     ts = int(_now_utc().timestamp())
@@ -2830,9 +3131,9 @@ async def handle_broadcast_message(update: Update, context: ContextTypes.DEFAULT
         if items
     ) or "none"
     logger.info(
-        "📣 [Broadcast %s] START label='%s' from=%s kind=%s bots=%d unique_users=%d legacy=%d queued_deliveries=%d rate=%d/s/bot [%s]",
+        "📣 [Broadcast %s] START label='%s' from=%s kind=%s bots=%d unique_users=%d legacy=%d skipped_bc_only=%d queued_deliveries=%d rate=%d/s/bot [%s]",
         bc_id, bc_label, src_disp, msg_kind, len(active_bots), total_users, len(legacy_uids),
-        total_targets, BROADCAST_RATE_PER_SEC, queue_summary,
+        skipped_broadcast_only, total_targets, BROADCAST_RATE_PER_SEC, queue_summary,
     )
 
     async def _run_bucket(bot_tok: str, items: list[tuple[int, bool]]) -> None:
@@ -2916,13 +3217,22 @@ async def handle_broadcast_message(update: Update, context: ContextTypes.DEFAULT
         batch_remove_users(to_remove)
 
     total_elapsed = _time.monotonic() - t_start
+    delete_at = await save_broadcast_record(
+        bc_id=bc_id,
+        label=bc_label,
+        mode="all",
+        scope_label="All Bots",
+        source_bot_token=cur_tok,
+        deliveries=deliveries,
+        ttl_hours=BROADCAST_TTL_HOURS,
+    )
     per_bot_log = ", ".join(
         f"{blbl}=sent:{sent_by_bot.get(blbl, 0)}/fail:{failed_by_bot.get(blbl, 0)}"
         for blbl in dict.fromkeys(list(sent_by_bot.keys()) + list(failed_by_bot.keys()))
     ) or "none"
     logger.info(
-        "✅ [Broadcast %s] DONE label='%s' messages_sent=%d unique_users=%d failed=%d removed=%d elapsed=%.2fs [%s]%s",
-        bc_id, bc_label, sent, len(reached_uids), failed, len(to_remove), total_elapsed, per_bot_log,
+        "✅ [Broadcast %s] DONE label='%s' messages_sent=%d unique_users=%d failed=%d removed=%d elapsed=%.2fs auto_delete='%s' [%s]%s",
+        bc_id, bc_label, sent, len(reached_uids), failed, len(to_remove), total_elapsed, format_ist(delete_at), per_bot_log,
         f" warning='{cross_bot_warning}'" if cross_bot_warning else "",
     )
 
@@ -2934,6 +3244,7 @@ async def handle_broadcast_message(update: Update, context: ContextTypes.DEFAULT
         "bot_token": cur_tok,
         "mode": "all",
         "scope_label": "All Bots",
+        "delete_at": delete_at.isoformat(),
     })
 
     breakdown_lines = "\n".join(
@@ -2952,13 +3263,436 @@ async def handle_broadcast_message(update: Update, context: ContextTypes.DEFAULT
         f"  ❌ Failed: <code>{failed}</code>\n"
         f"  🔕 Removed deactivated/blocked: <code>{len(to_remove)}</code>\n"
         f"  ⚡ Rate limit: <code>{BROADCAST_RATE_PER_SEC} users/sec per bot</code>\n"
+        f"  ⏰ Auto-delete: <b>{html.escape(format_ist(delete_at))}</b> ({BROADCAST_TTL_HOURS}h)\n"
         f"{warn_line}\n"
         f"<i>Broadcast ID: <code>{bc_id}</code></i>\n"
-        "Tap below to delete <b>this</b> broadcast from all bots &amp; chats.",
+        "Tap below to delete <b>this</b> broadcast early from all bots &amp; chats.",
         parse_mode='HTML',
         reply_markup=delete_btn,
     )
     return ConversationHandler.END
+
+
+def _get_fleet_bots_by_token(context=None) -> dict[str, object]:
+    """Return {bot_token: Bot} for every active bot in the fleet (and context.bot if provided)."""
+    bots_by_token: dict[str, object] = {}
+    if _fleet_manager and _fleet_manager.slots:
+        for slot in _fleet_manager.slots:
+            if slot.status in ("dead", "banned", "stopped"):
+                continue
+            bot_obj = getattr(getattr(slot, "application", None), "bot", None)
+            if bot_obj is not None:
+                bots_by_token[slot.token] = bot_obj
+    if context is not None and getattr(context, "bot", None) is not None:
+        tok = _get_bot_token(context)
+        if tok:
+            bots_by_token.setdefault(tok, context.bot)
+    return bots_by_token
+
+
+def _get_broadcast_only_bot_obj(preferred_token: str = ""):
+    """Resolve the active @Videos69_Broadcast_bot Bot instance (for user/admin ad notifications)."""
+    if _fleet_manager and _fleet_manager.slots:
+        if preferred_token:
+            slot = _fleet_manager.get_slot_by_token(preferred_token)
+            if slot and slot.status not in ("dead", "banned", "stopped"):
+                b = getattr(getattr(slot, "application", None), "bot", None)
+                if b is not None:
+                    return b, slot.token
+        for slot in _fleet_manager.slots:
+            if slot.status in ("dead", "banned", "stopped"):
+                continue
+            b = getattr(getattr(slot, "application", None), "bot", None)
+            if b is not None and getattr(slot, "is_broadcast_only", False):
+                return b, slot.token
+        for slot in _fleet_manager.slots:
+            if slot.status in ("dead", "banned", "stopped"):
+                continue
+            b = getattr(getattr(slot, "application", None), "bot", None)
+            if b is not None:
+                return b, slot.token
+    return None, ""
+
+
+async def _delete_broadcast_deliveries(
+    bc_id: str,
+    bc_label: str,
+    deliveries: list[tuple[str, int, int]],
+    bots_by_token: dict[str, object],
+    log_tag: str = "DeleteBroadcast",
+) -> tuple[int, int, float]:
+    """Delete all delivered messages for a broadcast across their originating bots at <=10/sec/bot."""
+    by_bot: dict[str, list[tuple[int, int]]] = {}
+    for tok, uid, mid in deliveries:
+        by_bot.setdefault(tok, []).append((uid, mid))
+
+    t_del_start = _time.monotonic()
+    logger.info(
+        "🗑️ [%s %s] START label='%s' messages=%d bots=%d rate=%d/s/bot",
+        log_tag, bc_id, bc_label, len(deliveries), len(by_bot), BROADCAST_RATE_PER_SEC,
+    )
+
+    deleted = 0
+    failed = 0
+
+    async def _delete_bucket(tok: str, items: list[tuple[int, int]]) -> None:
+        nonlocal deleted, failed
+        bot_obj = bots_by_token.get(tok)
+        bot_lbl = getattr(bot_obj, "username", None) or f"tok={tok[:8]}"
+        if bot_obj is None:
+            failed += len(items)
+            logger.warning("⚠️ [%s %s] Bot %s offline — skipped %d message(s)", log_tag, bc_id, bot_lbl, len(items))
+            return
+        b_del = 0
+        b_fail = 0
+        for uid, mid in items:
+            try:
+                await _call_bot_with_rate_limit(
+                    tok,
+                    lambda bot_obj=bot_obj, uid=uid, mid=mid: bot_obj.delete_message(chat_id=uid, message_id=mid),
+                    log_label=f"{log_tag} {bc_id} @{bot_lbl}",
+                )
+                deleted += 1
+                b_del += 1
+            except Exception:
+                failed += 1
+                b_fail += 1
+        logger.info(
+            "🗑️ [%s %s] BOT DONE %s deleted=%d failed=%d",
+            log_tag, bc_id, bot_lbl, b_del, b_fail,
+        )
+
+    if by_bot:
+        await asyncio.gather(*[_delete_bucket(tok, items) for tok, items in by_bot.items()])
+
+    elapsed = _time.monotonic() - t_del_start
+    logger.info(
+        "✅ [%s %s] DONE label='%s' deleted=%d failed=%d elapsed=%.2fs",
+        log_tag, bc_id, bc_label, deleted, failed, elapsed,
+    )
+    return deleted, failed, elapsed
+
+
+async def _execute_approved_ad_booking(booking: dict) -> dict:
+    """Broadcast an admin-approved scheduled ad across its booked video bot(s) and arm 24h auto-delete."""
+    booking_id = booking["booking_id"]
+    pkg_type = booking.get("package_type", "combo")
+    wanted_keys = {
+        f"@{str(b).strip().lstrip('@').lower()}"
+        for b in (booking.get("target_bots") or [])
+        if str(b or "").strip().lstrip("@")
+    }
+
+    all_video_bots = _get_active_broadcast_bots(context=None, exclude_broadcast_only=True)
+    if pkg_type == "combo":
+        target_bots = all_video_bots
+    else:
+        target_bots = [b for b in all_video_bots if b["key"] in wanted_keys]
+
+    if not target_bots:
+        err = "No matching active video bots online to deliver scheduled ad."
+        logger.warning("⚠️ [AdBroadcast %s] %s", booking_id, err)
+        await mark_ad_booking_failed(booking_id, err)
+        return {"ok": False, "error": err}
+
+    source_bot, source_token = _get_broadcast_only_bot_obj(booking.get("source_bot_token") or "")
+    if source_bot is None:
+        source_bot = target_bots[0]["bot"]
+        source_token = target_bots[0]["token"]
+
+    payload = _BroadcastPayload.from_dict(booking.get("ad_payload") or {}, source_bot, source_token)
+    bots_by_key = {b["key"]: b for b in target_bots if b["key"]}
+    bot_by_token = {b["token"]: b for b in target_bots}
+
+    buckets: dict[str, list[tuple[int, bool]]] = {b["token"]: [] for b in target_bots}
+    legacy_uids: set[int] = set()
+
+    if pkg_type == "combo":
+        routes = await get_user_bot_routes()
+        all_uids = list(dict.fromkeys(list(routes.keys()) + get_all_user_ids()))
+        for uid in all_uids:
+            known_keys = routes.get(uid, [])
+            if known_keys and all(is_broadcast_only_bot_username(k) for k in known_keys):
+                continue
+            matched: list[dict] = []
+            for k in known_keys:
+                if is_broadcast_only_bot_username(k):
+                    continue
+                entry = bots_by_key.get(k)
+                if entry is not None and entry not in matched:
+                    matched.append(entry)
+            if matched:
+                for entry in matched:
+                    buckets[entry["token"]].append((uid, False))
+            else:
+                legacy_uids.add(uid)
+                for entry in target_bots:
+                    buckets[entry["token"]].append((uid, True))
+    else:
+        for entry in target_bots:
+            uids = await get_users_for_bot(entry["username"]) if entry["username"] else []
+            for uid in uids:
+                buckets[entry["token"]].append((uid, False))
+
+    ts = int(_now_utc().timestamp())
+    bc_id = f"ad_{booking_id}_{ts}"
+    bc_label = f"Ad {booking_id} ({(_now_utc() + _IST_OFFSET).strftime('%d %b %I:%M %p')})"
+    t_start = _time.monotonic()
+    deliveries: list[tuple[str, int, int]] = []
+    sent_by_bot: dict[str, int] = {}
+    failed_by_bot: dict[str, int] = {}
+    reached_uids: set[int] = set()
+    deactivated: list[int] = []
+    sent = 0
+    failed = 0
+    cross_bot_warning: str | None = None
+
+    def _bot_label(entry: dict) -> str:
+        return f"@{entry['username']}" if entry["username"] else f"Slot #{entry['slot']}"
+
+    queue_summary = ", ".join(
+        f"{_bot_label(bot_by_token[btok])}={len(items)}"
+        for btok, items in buckets.items()
+        if items
+    ) or "none"
+    logger.info(
+        "📣 [AdBroadcast %s / %s] START pkg=%s user=%d bots=%d legacy=%d rate=%d/s/bot [%s]",
+        booking_id, bc_id, pkg_type, booking["user_id"], len(target_bots), len(legacy_uids),
+        BROADCAST_RATE_PER_SEC, queue_summary,
+    )
+
+    async def _run_ad_bucket(bot_tok: str, items: list[tuple[int, bool]]) -> None:
+        nonlocal sent, failed, cross_bot_warning
+        entry = bot_by_token[bot_tok]
+        lbl = _bot_label(entry)
+        b_sent = 0
+        b_failed = 0
+        b_t0 = _time.monotonic()
+        for uid, is_legacy in items:
+            try:
+                sent_msg = await _call_bot_with_rate_limit(
+                    bot_tok,
+                    lambda entry=entry, uid=uid: payload.send_via(entry, uid),
+                    log_label=f"AdBroadcast {booking_id} {lbl}",
+                )
+                deliveries.append((bot_tok, uid, sent_msg.message_id))
+                sent += 1
+                b_sent += 1
+                reached_uids.add(uid)
+                sent_by_bot[lbl] = sent_by_bot.get(lbl, 0) + 1
+                if b_sent % 25 == 0:
+                    logger.info(
+                        "📣 [AdBroadcast %s] PROGRESS %s sent=%d/%d failed=%d",
+                        booking_id, lbl, b_sent, len(items), b_failed,
+                    )
+                if is_legacy and entry["username"]:
+                    await record_user_bot_reachable(uid, entry["username"])
+            except _CrossBotUnsupportedError as exc:
+                cross_bot_warning = str(exc)
+                if not is_legacy:
+                    failed += 1
+                    b_failed += 1
+                logger.warning("⚠️ [AdBroadcast %s] %s UNSUPPORTED media: %s", booking_id, lbl, exc)
+                break
+            except Exception as exc:
+                kind = _classify_delivery_error(exc)
+                if kind == "deactivated":
+                    deactivated.append(uid)
+                    if not is_legacy:
+                        failed += 1
+                        b_failed += 1
+                elif is_legacy and kind == "unreachable":
+                    continue
+                else:
+                    failed += 1
+                    b_failed += 1
+        failed_by_bot[lbl] = b_failed
+        logger.info(
+            "🤖 [AdBroadcast %s] BOT DONE %s sent=%d failed=%d queued=%d elapsed=%.2fs",
+            booking_id, lbl, b_sent, b_failed, len(items), _time.monotonic() - b_t0,
+        )
+
+    await asyncio.gather(*[_run_ad_bucket(btok, items) for btok, items in buckets.items() if items])
+
+    if deactivated:
+        batch_remove_users(deactivated)
+
+    scope_label = "All Bots Combo" if pkg_type == "combo" else ", ".join(f"@{b['username']}" for b in target_bots)
+    delete_at = await save_broadcast_record(
+        bc_id=bc_id,
+        label=bc_label,
+        mode="ad_combo" if pkg_type == "combo" else "ad_single",
+        scope_label=scope_label,
+        source_bot_token=source_token,
+        deliveries=deliveries,
+        ttl_hours=AD_SLOT_DURATION_HOURS,
+        booking_id=booking_id,
+    )
+    await mark_ad_booking_live(booking_id, bc_id, delete_at_utc=delete_at)
+    _store_broadcast_history(bc_id, {
+        "deliveries": deliveries,
+        "ids": {},
+        "label": bc_label,
+        "sent": sent,
+        "bot_token": source_token,
+        "mode": "all" if pkg_type == "combo" else "single",
+        "scope_label": scope_label,
+        "booking_id": booking_id,
+        "delete_at": delete_at.isoformat(),
+    })
+
+    elapsed = _time.monotonic() - t_start
+    per_bot_log = ", ".join(
+        f"{blbl}=sent:{sent_by_bot.get(blbl, 0)}/fail:{failed_by_bot.get(blbl, 0)}"
+        for blbl in dict.fromkeys(list(sent_by_bot.keys()) + list(failed_by_bot.keys()))
+    ) or "none"
+    logger.info(
+        "✅ [AdBroadcast %s / %s] DONE messages_sent=%d unique_users=%d failed=%d elapsed=%.2fs auto_delete='%s' [%s]",
+        booking_id, bc_id, sent, len(reached_uids), failed, elapsed, format_ist(delete_at), per_bot_log,
+    )
+
+    breakdown_lines = "\n".join(
+        f"  • {html.escape(blbl)}: <code>{cnt}</code>"
+        for blbl, cnt in sent_by_bot.items()
+    )
+    breakdown_block = f"\n{breakdown_lines}" if breakdown_lines else ""
+    warn_line = f"\n⚠️ {html.escape(cross_bot_warning)}\n" if cross_bot_warning else ""
+
+    # Notify Advertiser & Admin via @Videos69_Broadcast_bot
+    if source_bot is not None:
+        try:
+            await source_bot.send_message(
+                chat_id=booking["user_id"],
+                text=(
+                    f"🚀 <b>Your Promotion is Now LIVE!</b>\n\n"
+                    f"🆔 <b>Booking ID:</b> <code>{html.escape(booking_id)}</code>\n"
+                    f"📢 <b>Scope:</b> {html.escape(scope_label)}\n"
+                    f"📬 <b>Messages Sent:</b> <code>{sent}</code>{breakdown_block}\n"
+                    f"⏰ <b>Auto-Delete After {AD_SLOT_DURATION_HOURS}h:</b> {html.escape(format_ist(delete_at))}\n\n"
+                    "Thank you for promoting with us! 🎉"
+                ),
+                parse_mode='HTML',
+                disable_web_page_preview=True,
+            )
+        except Exception as exc:
+            logger.warning("⚠️ [AdBroadcast %s] Could not notify advertiser %d: %s", booking_id, booking["user_id"], exc)
+
+        try:
+            del_btn = InlineKeyboardMarkup([
+                [InlineKeyboardButton("🗑️ Delete Early", callback_data=f"admin_delete_bc_{bc_id}")]
+            ])
+            await source_bot.send_message(
+                chat_id=ADMIN_USER_ID,
+                text=(
+                    f"✅ <b>Scheduled Ad Broadcast Complete!</b>\n\n"
+                    f"🆔 <b>Booking ID:</b> <code>{html.escape(booking_id)}</code>\n"
+                    f"👤 <b>Advertiser:</b> {html.escape(booking.get('first_name') or 'User')} "
+                    f"({html.escape(booking.get('username') or str(booking['user_id']))})\n"
+                    f"📢 <b>Scope:</b> {html.escape(scope_label)}\n"
+                    f"📬 <b>Sent:</b> <code>{sent}</code> (unique: <code>{len(reached_uids)}</code>){breakdown_block}\n"
+                    f"❌ <b>Failed:</b> <code>{failed}</code>\n"
+                    f"⏰ <b>Auto-Delete ({AD_SLOT_DURATION_HOURS}h):</b> {html.escape(format_ist(delete_at))}\n"
+                    f"{warn_line}"
+                ),
+                parse_mode='HTML',
+                reply_markup=del_btn,
+                disable_web_page_preview=True,
+            )
+        except Exception as exc:
+            logger.warning("⚠️ [AdBroadcast %s] Could not notify admin: %s", booking_id, exc)
+
+    return {"ok": True, "bc_id": bc_id, "sent": sent, "unique": len(reached_uids), "failed": failed}
+
+
+async def _process_scheduled_broadcast_tick(now_utc: datetime | None = None) -> dict:
+    """Single scheduler tick: execute due approved ads and 24-hour broadcast auto-deletions."""
+    ref_now = now_utc or _now_utc()
+    ads_sent = 0
+    auto_deleted = 0
+
+    # 1. Execute any approved ad bookings whose scheduled_start_utc has arrived
+    due_ads = await claim_due_approved_bookings(now_utc=ref_now)
+    for booking in due_ads:
+        try:
+            res = await _execute_approved_ad_booking(booking)
+            if res.get("ok"):
+                ads_sent += 1
+        except Exception as exc:
+            logger.error("❌ [AdBroadcast %s] Unexpected execution error: %s", booking.get("booking_id"), exc)
+            await mark_ad_booking_failed(booking["booking_id"], str(exc))
+
+    # 2. Auto-delete any broadcasts (/broadcast, /post, or live ads) older than 24 hours
+    due_dels = await claim_due_broadcast_deletions(now_utc=ref_now)
+    if due_dels:
+        bots_by_token = _get_fleet_bots_by_token()
+        notify_bot, _ = _get_broadcast_only_bot_obj()
+        for rec in due_dels:
+            bc_id = rec["bc_id"]
+            bc_label = rec.get("label") or bc_id
+            deliveries = rec.get("deliveries") or []
+            deleted, failed, elapsed = await _delete_broadcast_deliveries(
+                bc_id=bc_id,
+                bc_label=bc_label,
+                deliveries=deliveries,
+                bots_by_token=bots_by_token,
+                log_tag="AutoDelete24h",
+            )
+            await mark_broadcast_deleted(bc_id)
+            _broadcast_history.pop(bc_id, None)
+            auto_deleted += 1
+
+            booking_id = rec.get("booking_id")
+            if booking_id:
+                await mark_ad_booking_completed(booking_id)
+                booking = await get_ad_booking(booking_id)
+                if booking and notify_bot is not None:
+                    try:
+                        await notify_bot.send_message(
+                            chat_id=booking["user_id"],
+                            text=(
+                                f"⏰ <b>24-Hour Promotion Completed</b>\n\n"
+                                f"🆔 <b>Booking ID:</b> <code>{html.escape(booking_id)}</code>\n"
+                                f"🗑️ Your promotion has completed its 24-hour run and was automatically removed from all bots.\n\n"
+                                "Tap /start anytime to book your next slot! 🚀"
+                            ),
+                            parse_mode='HTML',
+                        )
+                    except Exception:
+                        pass
+
+            if notify_bot is not None:
+                try:
+                    await notify_bot.send_message(
+                        chat_id=ADMIN_USER_ID,
+                        text=(
+                            f"🧹 <b>24-Hour Auto-Delete Completed</b>\n\n"
+                            f"📣 <b>Broadcast:</b> {html.escape(bc_label)} [<code>{html.escape(rec.get('scope_label') or '')}</code>]\n"
+                            f"🗑️ <b>Deleted:</b> <code>{deleted}</code> chats | ⚠️ <b>Failed:</b> <code>{failed}</code>\n"
+                            f"⏱️ <b>Elapsed:</b> <code>{elapsed:.1f}s</code>"
+                        ),
+                        parse_mode='HTML',
+                    )
+                except Exception:
+                    pass
+
+    return {"ads_sent": ads_sent, "auto_deleted": auto_deleted}
+
+
+async def _broadcast_and_ad_scheduler_loop() -> None:
+    """Fleet background task polling every 15s for due scheduled ads & 24h broadcast auto-deletes."""
+    logger.info(
+        "⏰ Broadcast scheduler started (24h auto-delete TTL=%dh, ad slot duration=%dh)",
+        BROADCAST_TTL_HOURS, AD_SLOT_DURATION_HOURS,
+    )
+    while True:
+        try:
+            await _process_scheduled_broadcast_tick()
+        except asyncio.CancelledError:
+            logger.info("🛑 Broadcast scheduler stopped.")
+            break
+        except Exception as exc:
+            logger.warning("⚠️ Broadcast scheduler tick error: %s", exc)
+        await asyncio.sleep(15)
 
 
 async def admin_delete_broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2974,9 +3708,20 @@ async def admin_delete_broadcast_command(update: Update, context: ContextTypes.D
 
         bc_id = query.data.replace('admin_delete_bc_', '', 1)
         bc = _broadcast_history.get(bc_id)
+        booking_id = bc.get("booking_id") if bc else None
+        if not bc:
+            db_rec = await get_broadcast_record_with_deliveries(bc_id)
+            if db_rec and db_rec.get("status") != "deleted":
+                bc = {
+                    "label": db_rec["label"],
+                    "deliveries": db_rec["deliveries"],
+                    "bot_token": db_rec.get("source_bot_token", ""),
+                    "booking_id": db_rec.get("booking_id"),
+                }
+                booking_id = db_rec.get("booking_id")
         if not bc:
             await query.message.edit_text(
-                "⚠️ This broadcast/post is no longer in memory (bot may have restarted)."
+                "⚠️ This broadcast/post has already been deleted."
             )
             return
 
@@ -2987,9 +3732,7 @@ async def admin_delete_broadcast_command(update: Update, context: ContextTypes.D
             legacy_tok = bc.get('bot_token') or cur_tok
             deliveries = [(legacy_tok, uid, mid) for uid, mid in bc['ids'].items()]
 
-        bots_by_token = {b["token"]: b["bot"] for b in _get_active_broadcast_bots(context)}
-        if cur_tok and getattr(context, "bot", None) is not None:
-            bots_by_token.setdefault(cur_tok, context.bot)
+        bots_by_token = _get_fleet_bots_by_token(context)
 
         try:
             await query.message.edit_text(
@@ -3000,52 +3743,17 @@ async def admin_delete_broadcast_command(update: Update, context: ContextTypes.D
         except Exception:
             pass
 
-        by_bot: dict[str, list[tuple[int, int]]] = {}
-        for tok, uid, mid in deliveries:
-            by_bot.setdefault(tok, []).append((uid, mid))
-
-        t_del_start = _time.monotonic()
-        logger.info(
-            "🗑️ [DeleteBroadcast %s] START label='%s' messages=%d bots=%d rate=%d/s/bot",
-            bc_id, bc_label, len(deliveries), len(by_bot), BROADCAST_RATE_PER_SEC,
+        deleted, failed, _ = await _delete_broadcast_deliveries(
+            bc_id=bc_id,
+            bc_label=bc_label,
+            deliveries=deliveries,
+            bots_by_token=bots_by_token,
+            log_tag="DeleteBroadcast",
         )
-
-        deleted = 0
-        failed = 0
-
-        async def _delete_bucket(tok: str, items: list[tuple[int, int]]) -> None:
-            nonlocal deleted, failed
-            bot_obj = bots_by_token.get(tok)
-            bot_lbl = getattr(bot_obj, "username", None) or f"tok={tok[:8]}"
-            if bot_obj is None:
-                failed += len(items)
-                logger.warning("⚠️ [DeleteBroadcast %s] Bot %s offline — skipped %d message(s)", bc_id, bot_lbl, len(items))
-                return
-            b_del = 0
-            b_fail = 0
-            for uid, mid in items:
-                try:
-                    await _call_bot_with_rate_limit(
-                        tok,
-                        lambda bot_obj=bot_obj, uid=uid, mid=mid: bot_obj.delete_message(chat_id=uid, message_id=mid),
-                        log_label=f"DeleteBroadcast {bc_id} @{bot_lbl}",
-                    )
-                    deleted += 1
-                    b_del += 1
-                except Exception:
-                    failed += 1
-                    b_fail += 1
-            logger.info(
-                "🗑️ [DeleteBroadcast %s] BOT DONE %s deleted=%d failed=%d",
-                bc_id, bot_lbl, b_del, b_fail,
-            )
-
-        await asyncio.gather(*[_delete_bucket(tok, items) for tok, items in by_bot.items()])
         _broadcast_history.pop(bc_id, None)
-        logger.info(
-            "✅ [DeleteBroadcast %s] DONE label='%s' deleted=%d failed=%d elapsed=%.2fs",
-            bc_id, bc_label, deleted, failed, _time.monotonic() - t_del_start,
-        )
+        await mark_broadcast_deleted(bc_id)
+        if booking_id:
+            await mark_ad_booking_completed(booking_id)
 
         try:
             await query.message.edit_text(
@@ -3064,11 +3772,25 @@ async def admin_delete_broadcast_command(update: Update, context: ContextTypes.D
         return
 
     cur_tok = _get_bot_token(context)
+    merged: dict[str, dict] = {}
+    for rec in await get_active_broadcast_records(limit=20):
+        merged[rec["bc_id"]] = {
+            "label": rec["label"],
+            "scope_label": rec["scope_label"],
+            "mode": rec["mode"],
+            "sent": rec["sent_count"],
+            "bot_token": rec["source_bot_token"],
+            "delete_at": rec["delete_at"],
+        }
+    for bc_id, bc in list(_broadcast_history.items()):
+        if bc_id not in merged:
+            merged[bc_id] = bc
+
     matching_bcs = [
         (bc_id, bc)
-        for bc_id, bc in list(_broadcast_history.items())
+        for bc_id, bc in merged.items()
         if (
-            bc.get('mode') == 'all'
+            bc.get('mode') in ('all', 'ad_combo', 'ad_single')
             or not bc.get('bot_token')
             or bc.get('bot_token') == cur_tok
             or bc.get('target_token') == cur_tok
@@ -3077,18 +3799,25 @@ async def admin_delete_broadcast_command(update: Update, context: ContextTypes.D
 
     if not matching_bcs:
         await update.message.reply_text(
-            "⚠️ No broadcasts or posts in history for this bot.\n"
+            "⚠️ No active broadcasts or posts to delete.\n"
             "Send one first using /broadcast or /post."
         )
         return
 
-    text = "🗑️ <b>Select a broadcast or post to delete:</b>\n\n"
+    text = "🗑️ <b>Select an active broadcast or post to delete:</b>\n\n"
     keyboard = []
     for bc_id, bc in matching_bcs:
         label = bc.get('label', bc_id)
         scope = bc.get('scope_label', 'All Bots' if bc.get('mode') == 'all' else 'This Bot')
         sent = bc.get('sent', len(bc.get('deliveries') or bc.get('ids') or []))
-        text += f"  • <b>{html.escape(label)}</b> [{html.escape(scope)}] — <code>{sent}</code> users\n"
+        del_note = ""
+        if bc.get("delete_at"):
+            try:
+                del_dt = datetime.fromisoformat(str(bc["delete_at"]))
+                del_note = f" · auto-del {format_ist(del_dt)}"
+            except Exception:
+                pass
+        text += f"  • <b>{html.escape(label)}</b> [{html.escape(scope)}] — <code>{sent}</code> msgs{html.escape(del_note)}\n"
         keyboard.append([
             InlineKeyboardButton(
                 f"🗑️ Delete ‘{label}’ ({scope})",
@@ -3100,6 +3829,849 @@ async def admin_delete_broadcast_command(update: Update, context: ContextTypes.D
         text,
         parse_mode='HTML',
         reply_markup=InlineKeyboardMarkup(keyboard),
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  SELF-SERVE AD SLOT BOOKING, PHONEPE GIFT CARD PAYMENT & ADMIN APPROVAL
+#  (Active on @Videos69_Broadcast_bot)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _mask_gift_card(card_number: str) -> str:
+    digits = re.sub(r"\D", "", str(card_number or ""))
+    if len(digits) <= 4:
+        return "****"
+    return f"XXXX-XXXX-XXXX-{digits[-4:]}"
+
+
+async def _reply_or_edit(update: Update, text: str, reply_markup=None, parse_mode: str = "HTML"):
+    """Edit callback message when triggered via button, otherwise reply to command/message."""
+    if update.callback_query and update.callback_query.message:
+        try:
+            return await update.callback_query.message.edit_text(
+                text,
+                parse_mode=parse_mode,
+                reply_markup=reply_markup,
+                disable_web_page_preview=True,
+            )
+        except Exception:
+            pass
+    msg = update.effective_message
+    if msg is not None:
+        return await msg.reply_text(
+            text,
+            parse_mode=parse_mode,
+            reply_markup=reply_markup,
+            disable_web_page_preview=True,
+        )
+    return None
+
+
+async def _render_ad_date_picker(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Render currently booked slot windows + earliest & next available dates (IST)."""
+    draft = context.user_data.get("ad_draft") or {}
+    target_bots = list(draft.get("target_bots") or [])
+    pkg_label = draft.get("package_label", "Promotion")
+    amount = int(draft.get("amount_inr") or 0)
+
+    now_utc = _now_utc()
+    earliest_ist, active_bookings = await get_earliest_available_start_ist(
+        target_bots, now_utc=now_utc, duration_hours=AD_SLOT_DURATION_HOURS
+    )
+
+    booked_lines: list[str] = []
+    for b in active_bookings[:5]:
+        if b.get("start_dt") and b.get("end_dt"):
+            booked_lines.append(
+                f"  🔒 {html.escape(format_ist(b['start_dt']))} → {html.escape(format_ist(b['end_dt']))}"
+            )
+    booked_block = (
+        "⛔ <b>Already Booked Slot(s):</b>\n" + "\n".join(booked_lines) + "\n\n"
+        if booked_lines
+        else "🟢 <b>No conflicting slots right now!</b>\n\n"
+    )
+
+    # Collect up to 6 upcoming dates (starting at earliest_ist.date()) that have free slots
+    today_ist = now_utc.astimezone(timezone(_IST_OFFSET)).date()
+    date_buttons: list[InlineKeyboardButton] = []
+    scan_date = earliest_ist.date()
+    for offset in range(14):
+        d = scan_date + timedelta(days=offset)
+        avail_times = await get_available_times_for_date_ist(
+            target_bots, d, now_utc=now_utc, duration_hours=AD_SLOT_DURATION_HOURS
+        )
+        if not avail_times:
+            continue
+        tag = " (Today)" if d == today_ist else (" (Tomorrow)" if d == today_ist + timedelta(days=1) else "")
+        date_buttons.append(
+            InlineKeyboardButton(
+                f"📅 {d.strftime('%d %b')}{tag}",
+                callback_data=f"ad_date_{d.isoformat()}",
+            )
+        )
+        if len(date_buttons) >= 6:
+            break
+
+    earliest_utc = earliest_ist.astimezone(timezone.utc)
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                f"⚡ Earliest: {format_ist(earliest_utc)}",
+                callback_data=f"ad_ts_{int(earliest_utc.timestamp())}",
+            )
+        ]
+    ]
+    for i in range(0, len(date_buttons), 2):
+        rows.append(date_buttons[i:i + 2])
+    rows.append([
+        InlineKeyboardButton("⬅️ Change Package", callback_data="ad_book_start"),
+        InlineKeyboardButton("❌ Cancel", callback_data="ad_book_cancel"),
+    ])
+
+    text = (
+        "📅 <b>Step 2/4: Choose Advertisement Schedule Slot</b>\n\n"
+        f"📦 <b>Package:</b> {html.escape(pkg_label)}\n"
+        f"💰 <b>Price:</b> <b>₹{amount:,}</b> | ⏰ <b>Duration:</b> {AD_SLOT_DURATION_HOURS} Hours\n\n"
+        f"{booked_block}"
+        f"✅ <b>Available from:</b> <b>{html.escape(format_ist(earliest_utc))}</b> onwards\n\n"
+        "Tap <b>⚡ Earliest</b>, choose a date below, or type a custom IST date &amp; time\n"
+        "<i>(Example: <code>21 Dec 12:30 PM</code>)</i>:"
+    )
+    await _reply_or_edit(update, text, reply_markup=InlineKeyboardMarkup(rows))
+    return _AD_CHOOSE_DATE
+
+
+async def _send_phonepe_payment_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Display step-by-step PhonePe Gift Card payment instructions with video guide."""
+    draft = context.user_data.get("ad_draft") or {}
+    pkg_label = draft.get("package_label", "Promotion")
+    amount = int(draft.get("amount_inr") or 0)
+    start_dt = datetime.fromisoformat(draft["scheduled_start_utc"])
+    end_dt = datetime.fromisoformat(draft["scheduled_end_utc"])
+
+    text = (
+        "💳 <b>Step 4/4: Complete Payment via PhonePe Gift Card</b>\n\n"
+        f"📦 <b>Package:</b> {html.escape(pkg_label)}\n"
+        f"📅 <b>Scheduled Slot:</b> {html.escape(format_ist(start_dt))} → {html.escape(format_ist(end_dt))} ({AD_SLOT_DURATION_HOURS} Hours)\n"
+        f"💰 <b>Payable Amount:</b> <b>₹{amount:,}</b>\n\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "🎁 <b>How to Pay (PhonePe Gift Card Steps):</b>\n\n"
+        "1️⃣ Open the <b>PhonePe</b> app on your phone 📱\n"
+        "2️⃣ Search for <b>\"PhonePe Gift Card\"</b> 🎁\n"
+        f"3️⃣ Buy a Gift Card of exact amount <b>₹{amount:,}</b> 💰\n"
+        "4️⃣ Copy your <b>16-digit Gift Card Number</b> 🔢 and <b>6-digit PIN</b> 🔑\n"
+        "5️⃣ Send your <b>PhonePe Gift Card Number and PIN</b> right here 👇\n\n"
+        "🎥 <b>Watch this video</b>\n"
+        "👇\n"
+        f"{PHONEPE_PAYMENT_VIDEO_URL}\n\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "📩 <b>Give me your PhonePe Gift Card Number and PIN now:</b>\n"
+        "<i>Example:</i>\n"
+        "<code>1234567890123456</code>\n"
+        "<code>123456</code>\n\n"
+        "<i>💡 You can send both in one message, or send Card Number first and PIN next.\n"
+        "⏳ Broadcast will be sent automatically at your scheduled time once Admin approves your payment!</i>"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("▶️ Watch Payment Video Guide", url=PHONEPE_PAYMENT_VIDEO_URL)],
+        [InlineKeyboardButton("❌ Cancel Booking", callback_data="ad_book_cancel")],
+    ])
+    msg = update.effective_message
+    if msg is not None:
+        await msg.reply_text(text, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=False)
+    return _AD_PAYMENT_DETAILS
+
+
+async def _finalize_ad_booking_submission(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Create DB booking, notify advertiser, and forward preview + PhonePe details to Admin."""
+    user = update.effective_user
+    draft = context.user_data.get("ad_draft") or {}
+    cur_tok = _get_bot_token(context)
+    start_dt = datetime.fromisoformat(draft["scheduled_start_utc"])
+
+    ok, err_msg, booking = await create_ad_booking(
+        user_id=user.id,
+        username=user.username,
+        first_name=user.first_name or "",
+        package_type=draft["package_type"],
+        target_bots=list(draft["target_bots"]),
+        total_users_snapshot=int(draft.get("total_users_snapshot") or 0),
+        amount_inr=int(draft.get("amount_inr") or 0),
+        scheduled_start_utc=start_dt,
+        source_bot_token=cur_tok,
+        ad_chat_id=int(draft["ad_chat_id"]),
+        ad_message_id=int(draft["ad_message_id"]),
+        ad_payload=draft["ad_payload"],
+        gift_card_number=draft["gift_card_number"],
+        gift_card_pin=draft["gift_card_pin"],
+        duration_hours=AD_SLOT_DURATION_HOURS,
+    )
+
+    if not ok or booking is None:
+        # Keep draft (incl. ad & gift card) so user only picks a new free slot!
+        if update.effective_message:
+            await update.effective_message.reply_text(
+                f"⚠️ <b>That slot was just booked by someone else!</b>\n\n"
+                f"{html.escape(err_msg)}\n\n"
+                "Your ad message &amp; PhonePe details are saved — please pick the next available slot below 👇",
+                parse_mode="HTML",
+            )
+        return await _render_ad_date_picker(update, context)
+
+    context.user_data.pop("ad_draft", None)
+    context.user_data.pop("_ad_booking_active", None)
+
+    booking_id = booking["booking_id"]
+    pkg_label = draft.get("package_label", "Promotion")
+    amount = int(booking["amount_inr"])
+    s_str = format_ist(booking["start_dt"])
+    e_str = format_ist(booking["end_dt"])
+
+    logger.info(
+        "📝 [AdBooking %s] SUBMITTED user=%d pkg=%s bots=%d amount=₹%d start='%s'",
+        booking_id, user.id, booking["package_type"], len(booking["target_bots"]), amount, s_str,
+    )
+
+    user_kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📋 View My Bookings", callback_data="ad_my_bookings")],
+        [InlineKeyboardButton("📩 Contact Admin", url=f"https://t.me/{PROMO_ADMIN_BOT_USERNAME}")],
+    ])
+    if update.effective_message:
+        await update.effective_message.reply_text(
+            "✅ <b>Booking Submitted for Admin Verification!</b>\n\n"
+            f"🆔 <b>Booking ID:</b> <code>{html.escape(booking_id)}</code>\n"
+            f"📦 <b>Package:</b> {html.escape(pkg_label)}\n"
+            f"📅 <b>Scheduled Slot:</b> {html.escape(s_str)} → {html.escape(e_str)} ({AD_SLOT_DURATION_HOURS} Hours)\n"
+            f"💰 <b>Amount:</b> <b>₹{amount:,}</b>\n"
+            f"💳 <b>Gift Card:</b> <code>{html.escape(_mask_gift_card(booking['gift_card_number']))}</code>\n"
+            f"📌 <b>Status:</b> ⏳ Pending Admin Approval\n\n"
+            "🚀 Once Admin verifies your PhonePe Gift Card &amp; approves, your ad will be "
+            "<b>broadcasted automatically at your scheduled time</b> and stay live for 24 hours!",
+            parse_mode="HTML",
+            reply_markup=user_kb,
+            disable_web_page_preview=True,
+        )
+
+    # Forward exact ad preview + full PhonePe Gift Card details to Admin inside @Videos69_Broadcast_bot
+    bots_display = ", ".join(f"@{b.lstrip('@')}" for b in booking["target_bots"])
+    user_disp = f"@{user.username}" if user.username else f"UID {user.id}"
+    admin_kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✅ Approve & Schedule", callback_data=f"ad_admin_approve_{booking_id}"),
+            InlineKeyboardButton("❌ Reject", callback_data=f"ad_admin_reject_{booking_id}"),
+        ]
+    ])
+    admin_card = (
+        "🆕 <b>NEW AD BOOKING — PAYMENT APPROVAL REQUIRED</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"🆔 <b>Booking ID:</b> <code>{html.escape(booking_id)}</code>\n"
+        f"👤 <b>User:</b> {html.escape(user.first_name or 'User')} ({html.escape(user_disp)}) | <code>{user.id}</code>\n"
+        f"📦 <b>Package:</b> {html.escape(pkg_label)}\n"
+        f"🤖 <b>Target Bot(s):</b> <code>{html.escape(bots_display)}</code>\n"
+        f"📅 <b>Schedule:</b> <b>{html.escape(s_str)}</b> → <b>{html.escape(e_str)}</b> ({AD_SLOT_DURATION_HOURS}h)\n"
+        f"💰 <b>Amount:</b> <b>₹{amount:,}</b>\n\n"
+        "💳 <b>PhonePe Gift Card Details:</b>\n"
+        f"  🔢 <b>Card Number:</b> <code>{html.escape(booking['gift_card_number'])}</code>\n"
+        f"  🔑 <b>PIN:</b> <code>{html.escape(booking['gift_card_pin'])}</code>\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "👆 <i>Ad message preview is shown directly above.</i>\n"
+        "Tap <b>✅ Approve &amp; Schedule</b> only after redeeming the PhonePe Gift Card."
+    )
+    try:
+        try:
+            await context.bot.copy_message(
+                chat_id=ADMIN_USER_ID,
+                from_chat_id=booking["ad_chat_id"],
+                message_id=booking["ad_message_id"],
+            )
+        except Exception as copy_exc:
+            logger.warning("⚠️ [AdBooking %s] Could not copy ad preview to admin: %s", booking_id, copy_exc)
+        sent_admin = await context.bot.send_message(
+            chat_id=ADMIN_USER_ID,
+            text=admin_card,
+            parse_mode="HTML",
+            reply_markup=admin_kb,
+            disable_web_page_preview=True,
+        )
+        await set_ad_booking_admin_message(booking_id, ADMIN_USER_ID, sent_admin.message_id)
+    except Exception as admin_exc:
+        logger.warning("⚠️ [AdBooking %s] Failed sending approval card to admin: %s", booking_id, admin_exc)
+
+    # Also ping @videos69_Admin_Bot so admin gets alerted immediately
+    try:
+        ping_html = (
+            "🆕 <b>New Promotion Booking Waiting Approval</b>\n"
+            f"🆔 <code>{html.escape(booking_id)}</code> | 💰 <b>₹{amount:,}</b>\n"
+            f"📅 {html.escape(s_str)}\n"
+            f"👤 {html.escape(user.first_name or 'User')} ({html.escape(user_disp)})\n"
+            "👉 Open <b>@Videos69_Broadcast_bot</b> (or run <code>/bookings</code>) to preview &amp; Approve/Reject."
+        )
+        sess = await _get_http_session()
+        asyncio.create_task(send_admin_bot_alert(ping_html, session=sess))
+    except Exception:
+        pass
+
+    return ConversationHandler.END
+
+
+async def ad_book_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Entry point (button 'ad_book_start' or /book): choose promotion package on @Videos69_Broadcast_bot."""
+    if not _is_broadcast_only_bot(context):
+        return ConversationHandler.END
+
+    if update.callback_query:
+        await update.callback_query.answer()
+
+    promo_bots = _get_promo_rate_card_bots()
+    counts = await get_bot_user_counts(promo_bots)
+
+    total_users = 0
+    bot_entries: list[tuple[str, int, int]] = []
+    for uname in promo_bots:
+        cnt = int(counts.get(f"@{uname.lower()}", 0))
+        total_users += cnt
+        bot_entries.append((uname, cnt, _calc_ten_percent_rupees(cnt)))
+
+    combo_orig = _calc_ten_percent_rupees(total_users)
+    combo_disc = _calc_ten_percent_rupees(combo_orig)
+
+    context.user_data["_ad_booking_active"] = True
+    context.user_data["ad_draft"] = {
+        "promo_snapshot": {
+            "bots": bot_entries,
+            "total_users": total_users,
+            "combo_orig": combo_orig,
+            "combo_disc": combo_disc,
+        }
+    }
+
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                f"🔥 ALL {len(promo_bots)} BOTS COMBO — ₹{combo_disc:,} (90% OFF!)",
+                callback_data="ad_pkg_combo",
+            )
+        ]
+    ]
+    for idx, (uname, cnt, price) in enumerate(bot_entries):
+        rows.append([
+            InlineKeyboardButton(
+                f"{idx + 1}. @{uname} — {cnt:,} users | ₹{price:,}",
+                callback_data=f"ad_pkg_bot_{idx}",
+            )
+        ])
+    rows.append([InlineKeyboardButton("❌ Cancel", callback_data="ad_book_cancel")])
+
+    text = (
+        "📅 <b>Step 1/4: Choose Your Promotion Package</b>\n\n"
+        f"🔥 <b>ALL {len(promo_bots)} BOTS COMBO:</b> {total_users:,} total users — "
+        f"<s>₹{combo_orig:,}</s> <b>₹{combo_disc:,} ONLY!</b> (90% OFF 🎉)\n"
+        f"⏰ <b>Duration:</b> {AD_SLOT_DURATION_HOURS} Hours (auto-deletes after {AD_SLOT_DURATION_HOURS}h)\n\n"
+        "Tap a package below to check available time slots 👇"
+    )
+    await _reply_or_edit(update, text, reply_markup=InlineKeyboardMarkup(rows))
+    return _AD_CHOOSE_PACKAGE
+
+
+async def ad_book_choose_package(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Handle package selection button and display available date slots."""
+    query = update.callback_query
+    await query.answer()
+
+    draft = context.user_data.setdefault("ad_draft", {})
+    snap = draft.get("promo_snapshot")
+    if not snap:
+        return await ad_book_start(update, context)
+
+    data = query.data or ""
+    if data == "ad_pkg_combo":
+        bots_list = [b[0] for b in snap["bots"]]
+        draft["package_type"] = "combo"
+        draft["package_label"] = f"🔥 ALL {len(bots_list)} BOTS COMBO ({snap['total_users']:,} users)"
+        draft["target_bots"] = bots_list
+        draft["total_users_snapshot"] = int(snap["total_users"])
+        draft["amount_inr"] = int(snap["combo_disc"])
+    elif data.startswith("ad_pkg_bot_"):
+        try:
+            idx = int(data.replace("ad_pkg_bot_", "", 1))
+            uname, cnt, price = snap["bots"][idx]
+        except Exception:
+            return await ad_book_start(update, context)
+        draft["package_type"] = "single"
+        draft["package_label"] = f"@{uname} ({cnt:,} users)"
+        draft["target_bots"] = [uname]
+        draft["total_users_snapshot"] = int(cnt)
+        draft["amount_inr"] = int(price)
+    else:
+        return _AD_CHOOSE_PACKAGE
+
+    return await _render_ad_date_picker(update, context)
+
+
+async def ad_book_choose_date(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Handle tapping a date button: list ONLY non-overlapping time slots on that date."""
+    query = update.callback_query
+    await query.answer()
+    data = query.data or ""
+
+    if data == "ad_back_dates":
+        return await _render_ad_date_picker(update, context)
+
+    draft = context.user_data.get("ad_draft") or {}
+    target_bots = list(draft.get("target_bots") or [])
+    if not target_bots:
+        return await ad_book_start(update, context)
+
+    try:
+        date_str = data.replace("ad_date_", "", 1)
+        chosen_date = datetime.strptime(date_str, "%Y-%m-%d").date()
+    except Exception:
+        return await _render_ad_date_picker(update, context)
+
+    now_utc = _now_utc()
+    avail_times = await get_available_times_for_date_ist(
+        target_bots, chosen_date, now_utc=now_utc, duration_hours=AD_SLOT_DURATION_HOURS
+    )
+    if not avail_times:
+        await query.answer("⚠️ All slots on this date are booked. Choose another date!", show_alert=True)
+        return await _render_ad_date_picker(update, context)
+
+    # Check if an earlier booking ended on this date so we explicitly note 'from X onwards'
+    active_bookings = await get_active_slot_bookings(target_bots, now_utc=now_utc)
+    booked_note = ""
+    ist_tz = timezone(_IST_OFFSET)
+    for b in active_bookings:
+        if b.get("end_dt"):
+            end_ist = b["end_dt"].astimezone(ist_tz)
+            if end_ist.date() == chosen_date:
+                booked_note = (
+                    f"🔒 Earlier slots on <b>{chosen_date.strftime('%d %b')}</b> are booked till "
+                    f"<b>{end_ist.strftime('%I:%M %p IST')}</b> — showing available slots from "
+                    f"<b>{end_ist.strftime('%I:%M %p IST')}</b> onwards:\n\n"
+                )
+                break
+
+    time_buttons: list[InlineKeyboardButton] = []
+    for dt_ist in avail_times:
+        dt_utc = dt_ist.astimezone(timezone.utc)
+        time_buttons.append(
+            InlineKeyboardButton(
+                dt_ist.strftime("%I:%M %p"),
+                callback_data=f"ad_ts_{int(dt_utc.timestamp())}",
+            )
+        )
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for i in range(0, len(time_buttons), 3):
+        rows.append(time_buttons[i:i + 3])
+    rows.append([
+        InlineKeyboardButton("⬅️ Back to Dates", callback_data="ad_back_dates"),
+        InlineKeyboardButton("❌ Cancel", callback_data="ad_book_cancel"),
+    ])
+
+    text = (
+        f"🕒 <b>Choose Start Time — {chosen_date.strftime('%d %b %Y')} (IST)</b>\n\n"
+        f"{booked_note}"
+        f"📦 <b>Package:</b> {html.escape(draft.get('package_label', 'Promotion'))}\n"
+        f"⏰ Each slot stays live for <b>{AD_SLOT_DURATION_HOURS} Hours</b>.\n\n"
+        "Tap an available time below (or type a custom IST time like "
+        f"<code>{chosen_date.strftime('%d %b')} 12:30 PM</code>):"
+    )
+    await _reply_or_edit(update, text, reply_markup=InlineKeyboardMarkup(rows))
+    return _AD_CHOOSE_TIME
+
+
+async def _confirm_slot_selection(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    start_utc: datetime,
+) -> int:
+    """Validate selected start_utc, save to draft, and advance to content step (or finalize if re-picking)."""
+    draft = context.user_data.get("ad_draft") or {}
+    target_bots = list(draft.get("target_bots") or [])
+    if not target_bots:
+        return await ad_book_start(update, context)
+
+    now_utc = _now_utc()
+    if start_utc < now_utc + timedelta(minutes=2):
+        earliest_ist, _ = await get_earliest_available_start_ist(
+            target_bots, now_utc=now_utc, duration_hours=AD_SLOT_DURATION_HOURS
+        )
+        warn = (
+            f"⚠️ That time is in the past. Earliest available slot is "
+            f"<b>{html.escape(format_ist(earliest_ist.astimezone(timezone.utc)))}</b> onwards."
+        )
+        if update.effective_message:
+            await update.effective_message.reply_text(warn, parse_mode="HTML")
+        return _AD_CHOOSE_DATE
+
+    avail, conflict = await is_slot_available(
+        target_bots, start_utc, duration_hours=AD_SLOT_DURATION_HOURS, now_utc=now_utc
+    )
+    if not avail:
+        c_end = format_ist(conflict["end_dt"]) if conflict and conflict.get("end_dt") else "later"
+        c_start = format_ist(conflict["start_dt"]) if conflict and conflict.get("start_dt") else ""
+        warn = (
+            f"❌ <b>Slot Unavailable!</b>\n\n"
+            f"🔒 Booked window: <b>{html.escape(c_start)}</b> → <b>{html.escape(c_end)}</b>\n"
+            f"✅ Please select a slot from <b>{html.escape(c_end)}</b> onwards."
+        )
+        if update.callback_query:
+            await update.callback_query.answer("⚠️ That slot was just taken! Choose another.", show_alert=True)
+            return await _render_ad_date_picker(update, context)
+        if update.effective_message:
+            await update.effective_message.reply_text(warn, parse_mode="HTML")
+        return _AD_CHOOSE_DATE
+
+    end_utc = start_utc + timedelta(hours=AD_SLOT_DURATION_HOURS)
+    draft["scheduled_start_utc"] = start_utc.isoformat()
+    draft["scheduled_end_utc"] = end_utc.isoformat()
+
+    # If user already provided ad + gift card (re-selecting after conflict), submit immediately!
+    if draft.get("ad_payload") and draft.get("gift_card_number") and draft.get("gift_card_pin"):
+        return await _finalize_ad_booking_submission(update, context)
+
+    text = (
+        "📝 <b>Step 3/4: Send Your Advertisement Message</b>\n\n"
+        f"📦 <b>Package:</b> {html.escape(draft.get('package_label', 'Promotion'))}\n"
+        f"📅 <b>Selected Slot:</b> <b>{html.escape(format_ist(start_utc))}</b> → "
+        f"<b>{html.escape(format_ist(end_utc))}</b> ({AD_SLOT_DURATION_HOURS} Hours)\n"
+        f"💰 <b>Amount:</b> <b>₹{int(draft.get('amount_inr') or 0):,}</b>\n\n"
+        "Send the exact promotion message you want broadcasted now 👇\n"
+        "✅ Supported: <b>Text, Photo, Video (≤ 20 MB), GIF, or Document</b> "
+        "(with caption, emojis &amp; links).\n\n"
+        "<i>Send /cancel anytime to abort.</i>"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("⬅️ Change Slot", callback_data="ad_back_dates")],
+        [InlineKeyboardButton("❌ Cancel", callback_data="ad_book_cancel")],
+    ])
+    await _reply_or_edit(update, text, reply_markup=kb)
+    return _AD_SEND_CONTENT
+
+
+async def ad_book_choose_time(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Handle tapping an available timestamp button (ad_ts_<epoch>)."""
+    query = update.callback_query
+    await query.answer()
+    data = query.data or ""
+    try:
+        ts = int(data.replace("ad_ts_", "", 1))
+        start_utc = datetime.fromtimestamp(ts, tz=timezone.utc)
+    except Exception:
+        return await _render_ad_date_picker(update, context)
+    return await _confirm_slot_selection(update, context, start_utc)
+
+
+async def ad_book_custom_datetime(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Handle typed custom IST date/time during _AD_CHOOSE_DATE or _AD_CHOOSE_TIME."""
+    msg = update.message
+    if msg is None:
+        return _AD_CHOOSE_DATE
+    context.user_data["_ad_booking_handled_mid"] = msg.message_id
+    parsed_ist = parse_custom_ist_datetime(msg.text or "", now_utc=_now_utc())
+    if parsed_ist is None:
+        await msg.reply_text(
+            "⚠️ Could not understand that date/time.\n"
+            "Please tap a button above or type in IST like:\n"
+            "• <code>21 Dec 12:00 PM</code>\n"
+            "• <code>22 Dec 06:30 PM</code>\n"
+            "• <code>tomorrow 12 PM</code>",
+            parse_mode="HTML",
+        )
+        return _AD_CHOOSE_DATE
+    return await _confirm_slot_selection(update, context, parsed_ist.astimezone(timezone.utc))
+
+
+async def ad_book_receive_content(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Capture user's advertisement payload (text/photo/video/media) and show PhonePe payment steps."""
+    msg = update.message
+    if msg is None:
+        return _AD_SEND_CONTENT
+    context.user_data["_ad_booking_handled_mid"] = msg.message_id
+
+    draft = context.user_data.get("ad_draft")
+    if not draft or not draft.get("scheduled_start_utc"):
+        return await ad_book_start(update, context)
+
+    payload = _BroadcastPayload(msg, context.bot, _get_bot_token(context))
+    if payload.file_obj is not None:
+        fsize = int(getattr(payload.file_obj, "file_size", None) or 0)
+        if fsize > _TELEGRAM_MAX_DOWNLOAD_BYTES:
+            await msg.reply_text(
+                "⚠️ Your media file is larger than Telegram's <b>20 MB</b> cross-bot limit.\n"
+                "Please compress it under 20 MB (or send a photo/text ad) and send it again.",
+                parse_mode="HTML",
+            )
+            return _AD_SEND_CONTENT
+
+    if payload.text is None and payload.media_kind is None:
+        await msg.reply_text(
+            "⚠️ Please send a <b>text, photo, video (≤ 20 MB), GIF, or document</b> for your advertisement.",
+            parse_mode="HTML",
+        )
+        return _AD_SEND_CONTENT
+
+    draft["ad_chat_id"] = msg.chat_id
+    draft["ad_message_id"] = msg.message_id
+    draft["ad_payload"] = payload.to_dict()
+    return await _send_phonepe_payment_prompt(update, context)
+
+
+async def ad_book_receive_payment(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Capture user's PhonePe Gift Card Number and PIN (together or in two steps)."""
+    msg = update.message
+    if msg is None:
+        return _AD_PAYMENT_DETAILS
+    context.user_data["_ad_booking_handled_mid"] = msg.message_id
+
+    draft = context.user_data.get("ad_draft")
+    if not draft or not draft.get("ad_payload"):
+        return await ad_book_start(update, context)
+
+    card_no, pin = parse_phonepe_gift_card(msg.text or "")
+    if card_no:
+        draft["gift_card_number"] = card_no
+    if pin:
+        draft["gift_card_pin"] = pin
+
+    if draft.get("gift_card_number") and not draft.get("gift_card_pin"):
+        await msg.reply_text(
+            f"✅ <b>Gift Card Number received:</b> <code>{html.escape(_mask_gift_card(draft['gift_card_number']))}</code>\n\n"
+            "🔑 Now please send your <b>6-digit Gift Card PIN</b>:",
+            parse_mode="HTML",
+        )
+        return _AD_PAYMENT_DETAILS
+
+    if not draft.get("gift_card_number"):
+        await msg.reply_text(
+            "⚠️ Please send a valid <b>PhonePe Gift Card Number (16 digits)</b> and <b>6-digit PIN</b>.\n\n"
+            "<i>Example:</i>\n"
+            "<code>1234567890123456</code>\n"
+            "<code>123456</code>\n\n"
+            f"🎥 Need help? Watch: {PHONEPE_PAYMENT_VIDEO_URL}",
+            parse_mode="HTML",
+        )
+        return _AD_PAYMENT_DETAILS
+
+    return await _finalize_ad_booking_submission(update, context)
+
+
+async def ad_book_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Cancel the ad slot booking wizard cleanly."""
+    if update.callback_query:
+        await update.callback_query.answer("Booking cancelled.")
+    context.user_data.pop("ad_draft", None)
+    context.user_data.pop("_ad_booking_active", None)
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🚀 View Promotion Rate Card", callback_data="ad_show_rate_card")]
+    ])
+    await _reply_or_edit(
+        update,
+        "❌ Advertisement booking cancelled.\nTap below or send /start anytime to view the rate card.",
+        reply_markup=kb,
+    )
+    return ConversationHandler.END
+
+
+async def ad_back_to_rate_card_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query:
+        return
+    await query.answer()
+    text, kb = await _build_promo_rate_card()
+    await _reply_or_edit(update, text, reply_markup=kb)
+
+
+async def ad_my_bookings_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Show the user's recent promotion bookings & live statuses."""
+    query = update.callback_query
+    if not query:
+        return
+    await query.answer()
+
+    bookings = await get_user_ad_bookings(query.from_user.id, limit=8)
+    status_badges = {
+        "pending_approval": "⏳ Pending Admin Approval",
+        "approved": "✅ Approved & Scheduled",
+        "broadcasting": "📡 Broadcasting Now...",
+        "live": "🚀 LIVE (24h Running)",
+        "completed": "🏁 Completed (24h Done)",
+        "rejected": "❌ Rejected",
+        "failed": "⚠️ Failed — Contact Admin",
+    }
+
+    if not bookings:
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📅 Book Promotion Slot", callback_data="ad_book_start")],
+            [InlineKeyboardButton("⬅️ Back to Rate Card", callback_data="ad_show_rate_card")],
+        ])
+        await _reply_or_edit(
+            update,
+            "📋 <b>My Promotion Bookings</b>\n\nYou haven't booked any promotion slot yet. Tap below to book now! 🚀",
+            reply_markup=kb,
+        )
+        return
+
+    lines = ["📋 <b>My Promotion Bookings</b>\n"]
+    for b in bookings:
+        badge = status_badges.get(b["status"], b["status"])
+        scope = "All Bots Combo" if b["package_type"] == "combo" else ", ".join(f"@{x}" for x in b["target_bots"])
+        lines.append(
+            f"🆔 <code>{html.escape(b['booking_id'])}</code> — <b>{html.escape(badge)}</b>\n"
+            f"   📦 {html.escape(scope)} | 💰 ₹{int(b['amount_inr']):,}\n"
+            f"   📅 {html.escape(format_ist(b['start_dt']))} → {html.escape(format_ist(b['end_dt']))}"
+        )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📅 Book Another Slot", callback_data="ad_book_start")],
+        [InlineKeyboardButton("⬅️ Back to Rate Card", callback_data="ad_show_rate_card")],
+    ])
+    await _reply_or_edit(update, "\n\n".join(lines), reply_markup=kb)
+
+
+async def admin_ad_booking_action(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin-only callback: approve or reject a pending user ad booking."""
+    query = update.callback_query
+    if not query:
+        return
+    if not _is_admin(query.from_user.id):
+        await query.answer("⛔ Not authorized.", show_alert=True)
+        return
+
+    data = query.data or ""
+    if data.startswith("ad_admin_approve_"):
+        booking_id = data.replace("ad_admin_approve_", "", 1)
+        ok, msg, booking = await approve_ad_booking(booking_id)
+        if not ok or booking is None:
+            await query.answer(f"⚠️ {msg}", show_alert=True)
+            return
+
+        await query.answer("✅ Approved & scheduled!")
+        s_str = format_ist(booking["start_dt"])
+        e_str = format_ist(booking["end_dt"])
+        due_now = bool(booking.get("start_dt") and booking["start_dt"] <= _now_utc())
+        logger.info(
+            "✅ [AdBooking %s] APPROVED by admin (user=%d amount=₹%d start='%s' due_now=%s)",
+            booking_id, booking["user_id"], booking["amount_inr"], s_str, due_now,
+        )
+
+        orig_html = query.message.text_html if query.message else ""
+        status_footer = (
+            "\n\n✅ <b>APPROVED — Broadcasting now (scheduled time already reached)!</b>"
+            if due_now
+            else f"\n\n✅ <b>APPROVED — Auto-broadcast scheduled for {html.escape(s_str)}</b>"
+        )
+        try:
+            await query.message.edit_text(
+                (orig_html or f"Booking <code>{html.escape(booking_id)}</code>") + status_footer,
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
+        except Exception:
+            pass
+
+        # Notify advertiser
+        try:
+            user_note = (
+                "🚀 Your scheduled time has arrived — your advertisement is being broadcasted across all booked bots right now!"
+                if due_now
+                else f"⏰ Your advertisement will be <b>broadcasted automatically at {html.escape(s_str)}</b> "
+                     f"and stay live until <b>{html.escape(e_str)}</b> ({AD_SLOT_DURATION_HOURS} Hours)."
+            )
+            await context.bot.send_message(
+                chat_id=booking["user_id"],
+                text=(
+                    f"✅ <b>Payment Approved &amp; Promotion Confirmed!</b>\n\n"
+                    f"🆔 <b>Booking ID:</b> <code>{html.escape(booking_id)}</code>\n"
+                    f"💰 <b>Amount Verified:</b> <b>₹{int(booking['amount_inr']):,}</b>\n"
+                    f"📅 <b>Schedule:</b> {html.escape(s_str)} → {html.escape(e_str)}\n\n"
+                    f"{user_note}"
+                ),
+                parse_mode="HTML",
+            )
+        except Exception as exc:
+            logger.warning("⚠️ [AdBooking %s] Could not notify user on approval: %s", booking_id, exc)
+
+        if due_now:
+            asyncio.create_task(_process_scheduled_broadcast_tick())
+        return
+
+    if data.startswith("ad_admin_reject_"):
+        booking_id = data.replace("ad_admin_reject_", "", 1)
+        ok, msg, booking = await reject_ad_booking(booking_id)
+        if not ok or booking is None:
+            await query.answer(f"⚠️ {msg}", show_alert=True)
+            return
+
+        await query.answer("❌ Rejected & slot released.")
+        logger.info("❌ [AdBooking %s] REJECTED by admin (slot released)", booking_id)
+
+        orig_html = query.message.text_html if query.message else ""
+        try:
+            await query.message.edit_text(
+                (orig_html or f"Booking <code>{html.escape(booking_id)}</code>")
+                + "\n\n❌ <b>REJECTED — Time slot released for other users.</b>",
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
+        except Exception:
+            pass
+
+        try:
+            await context.bot.send_message(
+                chat_id=booking["user_id"],
+                text=(
+                    f"❌ <b>Promotion Booking Not Approved</b>\n\n"
+                    f"🆔 <b>Booking ID:</b> <code>{html.escape(booking_id)}</code>\n"
+                    "We could not verify your PhonePe Gift Card details.\n\n"
+                    f"📩 Please contact @{html.escape(PROMO_ADMIN_BOT_USERNAME)} if you think this is a mistake, "
+                    "or tap /start to submit a new booking."
+                ),
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+
+async def admin_bookings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin-only: /bookings — list pending, scheduled, and live ad slot bookings."""
+    if not _is_admin(update.effective_user.id):
+        await update.message.reply_text("⛔ You are not authorized to use this command.")
+        return
+
+    bookings = await get_pending_and_upcoming_bookings(limit=15)
+    if not bookings:
+        await update.message.reply_text("📭 No pending, scheduled, or live ad bookings right now.")
+        return
+
+    lines = ["📅 <b>AD SLOT BOOKINGS (Pending / Scheduled / Live)</b>\n"]
+    kb_rows: list[list[InlineKeyboardButton]] = []
+    for b in bookings:
+        scope = "All Bots" if b["package_type"] == "combo" else ", ".join(f"@{x}" for x in b["target_bots"])
+        u_disp = b.get("username") or f"UID {b['user_id']}"
+        card_block = (
+            f"\n   💳 Card: <code>{html.escape(b['gift_card_number'])}</code> | "
+            f"🔑 PIN: <code>{html.escape(b['gift_card_pin'])}</code>"
+            if b["status"] == "pending_approval"
+            else ""
+        )
+        lines.append(
+            f"🆔 <code>{html.escape(b['booking_id'])}</code> [<b>{html.escape(b['status'].upper())}</b>]\n"
+            f"   👤 {html.escape(b.get('first_name') or 'User')} ({html.escape(u_disp)}) | 💰 ₹{int(b['amount_inr']):,}\n"
+            f"   📦 {html.escape(scope)} | 📅 {html.escape(format_ist(b['start_dt']))} → {html.escape(format_ist(b['end_dt']))}"
+            f"{card_block}"
+        )
+        if b["status"] == "pending_approval":
+            kb_rows.append([
+                InlineKeyboardButton(f"✅ Approve {b['booking_id']}", callback_data=f"ad_admin_approve_{b['booking_id']}"),
+                InlineKeyboardButton(f"❌ Reject {b['booking_id']}", callback_data=f"ad_admin_reject_{b['booking_id']}"),
+            ])
+
+    await update.message.reply_text(
+        "\n\n".join(lines),
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(kb_rows) if kb_rows else None,
+        disable_web_page_preview=True,
     )
 
 
@@ -3116,10 +4688,49 @@ def _register_bot_handlers(application: Application, fleet_manager: BotFleetMana
     # ── Admin commands (@Deep12048 only) ──
     application.add_handler(CommandHandler("stats", admin_stats_command))
     application.add_handler(CommandHandler("botstatus", admin_botstatus_command))
+    application.add_handler(CommandHandler("bookings", admin_bookings_command))
     application.add_handler(CommandHandler("deletebroadcast", admin_delete_broadcast_command))
     application.add_handler(CommandHandler("cleanvideos", admin_clean_videos_command))
     application.add_handler(CommandHandler("videolikes", admin_video_likes_command))
     application.add_handler(CommandHandler("adminhelp", admin_help_command))
+
+    ad_booking_conv = ConversationHandler(
+        entry_points=[
+            CallbackQueryHandler(ad_book_start, pattern=r'^ad_book_start$'),
+            CommandHandler("book", ad_book_start),
+        ],
+        states={
+            _AD_CHOOSE_PACKAGE: [
+                CallbackQueryHandler(ad_book_choose_package, pattern=r'^ad_pkg_(combo|bot_\d+)$'),
+                CallbackQueryHandler(ad_book_start, pattern=r'^ad_book_start$'),
+            ],
+            _AD_CHOOSE_DATE: [
+                CallbackQueryHandler(ad_book_choose_date, pattern=r'^ad_date_\d{4}-\d{2}-\d{2}$'),
+                CallbackQueryHandler(ad_book_choose_time, pattern=r'^ad_ts_\d+$'),
+                CallbackQueryHandler(ad_book_start, pattern=r'^ad_book_start$'),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, ad_book_custom_datetime),
+            ],
+            _AD_CHOOSE_TIME: [
+                CallbackQueryHandler(ad_book_choose_time, pattern=r'^ad_ts_\d+$'),
+                CallbackQueryHandler(ad_book_choose_date, pattern=r'^ad_back_dates$'),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, ad_book_custom_datetime),
+            ],
+            _AD_SEND_CONTENT: [
+                CallbackQueryHandler(ad_book_choose_date, pattern=r'^ad_back_dates$'),
+                MessageHandler(filters.ALL & ~filters.COMMAND, ad_book_receive_content),
+            ],
+            _AD_PAYMENT_DETAILS: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, ad_book_receive_payment),
+            ],
+        },
+        fallbacks=[
+            CommandHandler("cancel", ad_book_cancel),
+            CallbackQueryHandler(ad_book_cancel, pattern=r'^ad_book_cancel$'),
+        ],
+        per_user=True,
+        allow_reentry=True,
+    )
+    application.add_handler(ad_booking_conv, group=-1)
 
     broadcast_conv = ConversationHandler(
         entry_points=[
@@ -3149,6 +4760,15 @@ def _register_bot_handlers(application: Application, fleet_manager: BotFleetMana
 
     application.add_handler(CallbackQueryHandler(
         admin_delete_broadcast_command, pattern=r'^admin_delete_bc_'
+    ))
+    application.add_handler(CallbackQueryHandler(
+        admin_ad_booking_action, pattern=r'^ad_admin_(approve|reject)_'
+    ))
+    application.add_handler(CallbackQueryHandler(
+        ad_my_bookings_callback, pattern=r'^ad_my_bookings$'
+    ))
+    application.add_handler(CallbackQueryHandler(
+        ad_back_to_rate_card_callback, pattern=r'^ad_show_rate_card$'
     ))
     application.add_handler(CallbackQueryHandler(button_callback))
 
@@ -3184,7 +4804,7 @@ def _schedule_bot_jobs(application: Application):
 
 async def _start_single_bot_slot(slot, fleet_manager: BotFleetManager):
     """Initialize, register, schedule, and begin polling one bot Application."""
-    global _primary_bot_token
+    global _primary_bot_token, _legacy_cleanup_scheduled
     if slot.slot == 1:
         _primary_bot_token = slot.token
 
@@ -3203,20 +4823,28 @@ async def _start_single_bot_slot(slot, fleet_manager: BotFleetManager):
     uname = (getattr(application.bot, "username", None) or slot.hint_username or "").lstrip("@")
     slot.username = uname
     slot.bot_id = getattr(application.bot, "id", None)
+    is_bc_only = bool(getattr(slot, "is_broadcast_only", False) or is_broadcast_only_bot_username(uname))
+    slot.broadcast_only = is_bc_only
 
     await register_bot_token(slot.token, uname)
 
-    await load_videos_from_channel(
-        application,
-        channel_identifier=slot.channel_identifier,
-        slot_num=slot.slot,
-        max_message_id=slot.max_message_id,
-    )
+    if not is_bc_only:
+        await load_videos_from_channel(
+            application,
+            channel_identifier=slot.channel_identifier,
+            slot_num=slot.slot,
+            max_message_id=slot.max_message_id,
+        )
 
-    asyncio.create_task(
-        _startup_pending_deletion_cleanup(application, is_primary=(slot.slot == 1)),
-        name=f"startup_pending_deletion_cleanup_{slot.slot}"
-    )
+        run_legacy_cleanup = not _legacy_cleanup_scheduled
+        _legacy_cleanup_scheduled = True
+        asyncio.create_task(
+            _startup_pending_deletion_cleanup(application, is_primary=run_legacy_cleanup),
+            name=f"startup_pending_deletion_cleanup_{slot.slot}"
+        )
+    else:
+        logger.info("📣 [Bot #%d] Broadcast-only bot detected (@%s) — video delivery disabled", slot.slot, uname)
+
     _schedule_bot_jobs(application)
 
     await application.start()
@@ -3229,8 +4857,12 @@ async def _start_single_bot_slot(slot, fleet_manager: BotFleetManager):
         error_callback=fleet_manager.make_polling_error_callback(slot),
     )
 
-    logger.info("🚀 [Bot #%d] ONLINE & POLLING: @%s (ID: %s)", slot.slot, uname, slot.bot_id)
-    print(f"🚀 [Bot #{slot.slot}] ONLINE & POLLING: @{uname} (ID: {slot.bot_id})", flush=True)
+    if is_bc_only:
+        logger.info("📣 [Bot #%d] ONLINE & POLLING (BROADCAST-ONLY): @%s (ID: %s)", slot.slot, uname, slot.bot_id)
+        print(f"📣 [Bot #{slot.slot}] ONLINE & POLLING (BROADCAST-ONLY): @{uname} (ID: {slot.bot_id})", flush=True)
+    else:
+        logger.info("🚀 [Bot #%d] ONLINE & POLLING: @%s (ID: %s)", slot.slot, uname, slot.bot_id)
+        print(f"🚀 [Bot #{slot.slot}] ONLINE & POLLING: @{uname} (ID: {slot.bot_id})", flush=True)
 
 
 async def _async_main():
@@ -3259,6 +4891,11 @@ async def _async_main():
     print(f"🌐 Starting {len(configs)} bot(s) in single script...", flush=True)
 
     started = await fleet.start_all(_start_single_bot_slot)
+
+    global _ad_scheduler_task
+    _ad_scheduler_task = asyncio.create_task(
+        _broadcast_and_ad_scheduler_loop(), name="broadcast_and_ad_scheduler"
+    )
 
     print("=" * 60)
     print(f"✅ FLEET ONLINE: {started}/{len(configs)} bots active & monitored")
