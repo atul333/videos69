@@ -34,30 +34,6 @@ _IST_OFFSET = timedelta(hours=5, minutes=30)
 
 WORKING_BOTS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "working_bots.json")
 
-DEFAULT_BROADCAST_ONLY_BOTS = ("videos69_broadcast_bot",)
-
-
-def get_broadcast_only_bot_keys() -> set[str]:
-    """Return normalized lowercase usernames (without '@') of broadcast-only bots."""
-    raw = str(os.getenv("BROADCAST_ONLY_BOTS", "") or "").strip()
-    items = [
-        x.strip().lstrip("@").lower()
-        for x in re.split(r"[,;\s]+", raw)
-        if x.strip()
-    ]
-    if not items:
-        items = list(DEFAULT_BROADCAST_ONLY_BOTS)
-    b_uname = str(os.getenv("BROADCAST_BOT_USERNAME", "") or "").strip().lstrip("@").lower()
-    if b_uname:
-        items.append(b_uname)
-    return set(items)
-
-
-def is_broadcast_only_bot_username(username: Optional[str]) -> bool:
-    """Return True if username belongs to a broadcast-only bot (e.g. @Videos69_Broadcast_bot)."""
-    clean = str(username or "").strip().lstrip("@").lower()
-    return bool(clean) and clean in get_broadcast_only_bot_keys()
-
 
 def _now_utc() -> datetime:
     return datetime.now(timezone.utc)
@@ -195,25 +171,6 @@ def _build_configs_from_map(env_map: dict[str, str]) -> list[dict]:
             "channel_identifier": ch_ident,
             "min_message_id": min_id,
             "max_message_id": max_id,
-            "broadcast_only": is_broadcast_only_bot_username(hint_uname),
-        })
-
-    # Optional dedicated BROADCAST_BOT_TOKEN env var (if not already in BOT_TOKEN_x)
-    bc_tok = _norm_token(env_map.get("BROADCAST_BOT_TOKEN", ""))
-    if bc_tok and bc_tok not in seen_tokens:
-        bc_uname = str(env_map.get("BROADCAST_BOT_USERNAME", "") or "Videos69_Broadcast_bot").strip().lstrip("@")
-        next_slot = (max(slot_tokens.keys()) + 1) if slot_tokens else 1
-        configs.append({
-            "slot": next_slot,
-            "token": bc_tok,
-            "hint_username": bc_uname,
-            "masked": mask_token(bc_tok),
-            "channel_id": None,
-            "channel_username": "",
-            "channel_identifier": None,
-            "min_message_id": 1,
-            "max_message_id": 1,
-            "broadcast_only": True,
         })
 
     return configs
@@ -831,8 +788,6 @@ def upsert_bot_in_working_list(
         old_clean = ""
     if not new_clean:
         return "skipped", ""
-    if is_broadcast_only_bot_username(new_clean):
-        return "skipped", ""
 
     pool = list(emojis_pool or DEFAULT_BOT_EMOJIS)
     data: dict
@@ -1289,13 +1244,11 @@ async def format_fleet_status_from_db(
     for r in merged:
         icon = status_icons.get(r["status"], f"⚪ {r['status'].upper()}")
         uname = f"@{r['username']}" if r["username"] else "(unknown)"
-        is_bc_only = is_broadcast_only_bot_username(r.get("username"))
-        bc_tag = " 📣[Broadcast Only]" if is_bc_only else ""
-        ch_info = "" if is_bc_only else (f" | ch=<code>{html.escape(str(r['channel_identifier']))}</code>" if r.get("channel_identifier") is not None else "")
-        max_info = "" if is_bc_only else (f" | max=<code>{r['max_message_id']}</code>" if r.get("max_message_id") is not None else "")
+        ch_info = f" | ch=<code>{html.escape(str(r['channel_identifier']))}</code>" if r.get("channel_identifier") is not None else ""
+        max_info = f" | max=<code>{r['max_message_id']}</code>" if r.get("max_message_id") is not None else ""
         err_part = f"\n   ↳ <i>{html.escape(r['last_error'][:90])}</i>" if r["last_error"] else ""
         lines.append(
-            f"<b>#{r['slot']}</b> {html.escape(uname)}{bc_tag} — {icon} | <code>{html.escape(r['masked_token'])}</code>{ch_info}{max_info}{err_part}"
+            f"<b>#{r['slot']}</b> {html.escape(uname)} — {icon} | <code>{html.escape(r['masked_token'])}</code>{ch_info}{max_info}{err_part}"
         )
 
     lines.append("━━━━━━━━━━━━━━━━━━━━")
@@ -1315,7 +1268,6 @@ class BotSlotState:
     channel_identifier: object = None
     min_message_id: int = 1
     max_message_id: int = 10
-    broadcast_only: bool = False
     bot_id: Optional[int] = None
     application: object = None
     status: str = "starting"  # starting | running | degraded | dead | banned | conflict | stopped
@@ -1330,10 +1282,6 @@ class BotSlotState:
     def display_username(self) -> str:
         uname = (self.username or self.hint_username).strip().lstrip("@")
         return f"@{uname}" if uname else "(unknown)"
-
-    @property
-    def is_broadcast_only(self) -> bool:
-        return bool(self.broadcast_only or is_broadcast_only_bot_username(self.username or self.hint_username))
 
 
 class BotFleetManager:
@@ -1360,7 +1308,6 @@ class BotFleetManager:
                 channel_identifier=cfg.get("channel_identifier"),
                 min_message_id=int(cfg.get("min_message_id") or 1),
                 max_message_id=int(cfg.get("max_message_id") or 10),
-                broadcast_only=bool(cfg.get("broadcast_only", False)),
             )
             for cfg in configs
         ]
@@ -1847,7 +1794,6 @@ class BotFleetManager:
             channel_identifier=ch_ident,
             min_message_id=min_id,
             max_message_id=max_id,
-            broadcast_only=is_broadcast_only_bot_username(clean_uname),
             status="starting",
         )
         self.slots.append(new_slot)
@@ -2135,9 +2081,8 @@ class BotFleetManager:
                 hrs, rem_m = divmod(mins, 60)
                 up_str = f" · up {hrs}h {rem_m}m" if hrs else f" · up {rem_m}m"
             err_note = f"\n   ↳ <code>{html.escape(s.last_error[:90])}</code>" if s.last_error and s.status != "running" else ""
-            bc_badge = " 📣[Broadcast Only]" if s.is_broadcast_only else ""
             lines.append(
-                f"{icon} <b>#{s.slot}</b> {html.escape(s.display_username)}{bc_badge} "
+                f"{icon} <b>#{s.slot}</b> {html.escape(s.display_username)} "
                 f"[<code>{html.escape(s.masked_token)}</code>] — <b>{s.status.upper()}</b>{up_str}{err_note}"
             )
         return "\n".join(lines)
