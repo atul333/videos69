@@ -165,9 +165,12 @@ CREATE TABLE IF NOT EXISTS bot_user_starts (
 CREATE INDEX IF NOT EXISTS idx_bus_username
     ON bot_user_starts(username)
     WHERE username IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_bus_status
-    ON bot_user_starts(delivery_status, bot_username);
 """
+
+
+def is_shared_db_ready() -> bool:
+    """Return True if premium_shared.db initialized cleanly."""
+    return bool(_db_ready)
 
 
 # ── Internal helpers ──────────────────────────────────────────────────────────
@@ -226,24 +229,25 @@ async def init_premium_sync():
         except Exception:
             pass  # Column already exists — safe to ignore
 
-        # Migrate shared_users columns if missing
+        # Migrate shared_users columns if missing (SQLite ALTER TABLE requires constant defaults!)
         for col_def in (
             "first_name TEXT NOT NULL DEFAULT ''",
             "started_bot TEXT NOT NULL DEFAULT ''",
             "legacy_probed INTEGER NOT NULL DEFAULT 0",
-            "joined_date TEXT NOT NULL DEFAULT (datetime('now'))",
-            "last_seen TEXT NOT NULL DEFAULT (datetime('now'))",
-            "updated_at TEXT NOT NULL DEFAULT (datetime('now'))"
+            "joined_date TEXT NOT NULL DEFAULT ''",
+            "last_seen TEXT NOT NULL DEFAULT ''",
+            "updated_at TEXT NOT NULL DEFAULT ''",
         ):
             try:
                 await db.execute(f"ALTER TABLE shared_users ADD COLUMN {col_def}")
             except Exception:
                 pass
 
-        # Migrate bot_user_starts delivery_status columns if missing
+        # Migrate bot_user_starts delivery_status & hint cooldown columns if missing
         for col_def in (
             "delivery_status TEXT NOT NULL DEFAULT 'active'",
             "status_updated_at TEXT",
+            "last_hint_sent_at TEXT",
         ):
             try:
                 await db.execute(f"ALTER TABLE bot_user_starts ADD COLUMN {col_def}")
@@ -1203,6 +1207,62 @@ async def mark_user_bot_status(user_id: int, bot_username: str, status: str) -> 
     await mark_user_bot_status_batch([(user_id, bot_username, status)])
 
 
+async def get_recently_hinted_pairs(cooldown_minutes: int = 60) -> set[tuple[int, str]]:
+    """Return {(user_id, '@bot_lower')} pairs that received a '/start' hint within cooldown_minutes."""
+    if cooldown_minutes <= 0 or not _db_ready:
+        return set()
+    cutoff_iso = _ser(_now_utc() - timedelta(minutes=int(cooldown_minutes)))
+    recent: set[tuple[int, str]] = set()
+    try:
+        db = await _open_db()
+        async with db.execute(
+            """
+            SELECT user_id, bot_username
+            FROM bot_user_starts
+            WHERE last_hint_sent_at IS NOT NULL AND last_hint_sent_at >= ?
+            """,
+            (cutoff_iso,),
+        ) as cur:
+            async for row in cur:
+                bkey = _format_bot_username(row[1]).lower()
+                if bkey:
+                    recent.add((int(row[0]), bkey))
+        await db.close()
+    except Exception as e:
+        print(f"⚠️ [SharedSync] get_recently_hinted_pairs error: {e}")
+    return recent
+
+
+async def record_start_hint_sent_batch(pairs: list[tuple[int, str]]) -> None:
+    """Record last_hint_sent_at for (user_id, bot_username) pairs so hints aren't duplicated on restarts."""
+    if not pairs or not _db_ready:
+        return
+    now_iso = _ser(_now_utc())
+    dedup: dict[tuple[int, str], tuple[int, str]] = {}
+    for uid, bot_raw in pairs:
+        bclean = _format_bot_username(bot_raw)
+        if uid and bclean:
+            dedup[(int(uid), bclean.lower())] = (int(uid), bclean)
+    if not dedup:
+        return
+    async with _write_lock:
+        try:
+            db = await _open_db()
+            for uid, bclean in dedup.values():
+                await db.execute(
+                    """
+                    UPDATE bot_user_starts
+                    SET last_hint_sent_at = ?
+                    WHERE user_id = ? AND LOWER(bot_username) = LOWER(?)
+                    """,
+                    (now_iso, uid, bclean),
+                )
+            await db.commit()
+            await db.close()
+        except Exception as e:
+            print(f"⚠️ [SharedSync] record_start_hint_sent_batch error: {e}")
+
+
 async def mark_legacy_users_probed_batch(user_ids: list[int]) -> None:
     """Mark legacy shared_users rows as probed so dead legacy users aren't re-probed every broadcast."""
     if not user_ids:
@@ -1306,6 +1366,7 @@ async def get_user_bot_routes_with_stats(active_only: bool = True) -> tuple[dict
 
     blocked_pairs: set[tuple[int, str]] = set()
     users_with_blocked: set[int] = set()
+    db = None
     try:
         db = await _open_db()
         async with db.execute(
@@ -1367,9 +1428,14 @@ async def get_user_bot_routes_with_stats(active_only: bool = True) -> tuple[dict
             for uid in users_with_blocked:
                 if uid not in routes:
                     excluded_uids.add(uid)
-        await db.close()
     except Exception as e:
         print(f"⚠️ [SharedSync] get_user_bot_routes error: {e}")
+    finally:
+        if db is not None:
+            try:
+                await db.close()
+            except Exception:
+                pass
     return routes, stats
 
 

@@ -50,11 +50,14 @@ from premium_sync import (
     # Bot tokens sync
     register_bot_token,
     # Central users sync (zero-load username tracking in premium_shared.db)
+    is_shared_db_ready,
     record_user_bot_start,
     record_user_bot_reachable,
     mark_user_bot_status,
     mark_user_bot_status_batch,
     mark_legacy_users_probed_batch,
+    get_recently_hinted_pairs,
+    record_start_hint_sent_batch,
     get_users_for_bot,
     get_user_bot_routes,
     get_user_bot_routes_with_stats,
@@ -152,6 +155,7 @@ BROADCAST_MIN_INTERVAL = 1.0 / BROADCAST_RATE_PER_SEC  # 0.1s per user per bot
 SEND_RESTART_HINT_ON_BOOT = str(
     os.getenv("SEND_RESTART_HINT_ON_BOOT", "1")
 ).strip().lower() not in ("0", "false", "no", "off")
+RESTART_HINT_COOLDOWN_MINUTES = max(0, int(os.getenv("RESTART_HINT_COOLDOWN_MINUTES", "60")))
 _restart_hint_task: asyncio.Task | None = None
 _TELEGRAM_MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024  # Bot API file download limit (20 MB)
 
@@ -3282,10 +3286,18 @@ async def _start_single_bot_slot(slot, fleet_manager: BotFleetManager):
     print(f"🚀 [Bot #{slot.slot}] ONLINE & POLLING: @{uname} (ID: {slot.bot_id})", flush=True)
 
 
-async def _send_restart_start_hint(fleet: BotFleetManager, delay_sec: float = 5.0) -> dict:
-    """After video69_bot.py starts/restarts, send compact '/start' hint to all active users at <=10/s/bot."""
+async def _send_restart_start_hint(
+    fleet: BotFleetManager,
+    delay_sec: float = 5.0,
+    cooldown_minutes: int | None = None,
+) -> dict:
+    """After video69_bot.py starts/restarts, send compact '/start' hint 1 time only per active user/bot at <=10/s/bot."""
     if delay_sec > 0:
         await asyncio.sleep(delay_sec)
+
+    if not is_shared_db_ready():
+        logger.warning("⚠️ [RestartHint] Shared DB is not ready — skipping restart hint to prevent duplicate sends.")
+        return {"sent": 0, "failed": 0, "skipped_blocked": 0, "skipped_recent": 0}
 
     active_bots: list[dict] = []
     for slot in (fleet.slots if fleet else []):
@@ -3304,18 +3316,20 @@ async def _send_restart_start_hint(fleet: BotFleetManager, delay_sec: float = 5.
         })
 
     if not active_bots:
-        return {"sent": 0, "failed": 0, "skipped_blocked": 0}
+        return {"sent": 0, "failed": 0, "skipped_blocked": 0, "skipped_recent": 0}
+
+    eff_cooldown = RESTART_HINT_COOLDOWN_MINUTES if cooldown_minutes is None else int(cooldown_minutes)
+    recently_hinted = await get_recently_hinted_pairs(cooldown_minutes=eff_cooldown) if eff_cooldown > 0 else set()
 
     routes, route_stats = await get_user_bot_routes_with_stats(active_only=True)
     skipped_blocked = int(route_stats.get("skipped_blocked_pairs") or 0)
-    excluded_uids = route_stats.get("excluded_uids") or set()
-    extra_local = [u for u in get_all_user_ids() if u not in routes and u not in excluded_uids]
-    all_uids = list(dict.fromkeys(list(routes.keys()) + extra_local))
+    all_uids = list(routes.keys())
 
     bots_by_key = {b["key"]: b for b in active_bots if b["key"]}
     bot_by_token = {b["token"]: b for b in active_bots}
     buckets: dict[str, list[tuple[int, bool]]] = {b["token"]: [] for b in active_bots}
     legacy_uids: set[int] = set()
+    skipped_recent = 0
 
     for uid in all_uids:
         known_keys = routes.get(uid, [])
@@ -3326,16 +3340,25 @@ async def _send_restart_start_hint(fleet: BotFleetManager, delay_sec: float = 5.
                 matched.append(entry)
         if matched:
             for entry in matched:
+                if (uid, entry["key"]) in recently_hinted:
+                    skipped_recent += 1
+                    continue
                 buckets[entry["token"]].append((uid, False))
         else:
             legacy_uids.add(uid)
             for entry in active_bots:
+                if (uid, entry["key"]) in recently_hinted:
+                    skipped_recent += 1
+                    continue
                 buckets[entry["token"]].append((uid, True))
 
     total_queued = sum(len(v) for v in buckets.values())
     if total_queued == 0:
-        logger.info("🔄 [RestartHint] No active users to notify (pre_skipped=%d)", skipped_blocked)
-        return {"sent": 0, "failed": 0, "skipped_blocked": skipped_blocked}
+        logger.info(
+            "🔄 [RestartHint] Nothing to send (pre_skipped_blocked=%d, skipped_already_sent=%d)",
+            skipped_blocked, skipped_recent,
+        )
+        return {"sent": 0, "failed": 0, "skipped_blocked": skipped_blocked, "skipped_recent": skipped_recent}
 
     hint_text = "🎬 Want to watch videos? Press /start or tap below 👇"
     hint_kb = InlineKeyboardMarkup([
@@ -3349,8 +3372,8 @@ async def _send_restart_start_hint(fleet: BotFleetManager, delay_sec: float = 5.
         f"{_lbl(bot_by_token[tok])}={len(items)}" for tok, items in buckets.items() if items
     )
     logger.info(
-        "🔄 [RestartHint] START bots=%d active_users=%d legacy=%d pre_skipped=%d queued=%d rate=%d/s/bot [%s]",
-        len(active_bots), len(all_uids), len(legacy_uids), skipped_blocked,
+        "🔄 [RestartHint] START bots=%d active_users=%d legacy=%d pre_skipped=%d skipped_recent=%d queued=%d rate=%d/s/bot [%s]",
+        len(active_bots), len(all_uids), len(legacy_uids), skipped_blocked, skipped_recent,
         total_queued, BROADCAST_RATE_PER_SEC, queue_summary,
     )
 
@@ -3360,6 +3383,7 @@ async def _send_restart_start_hint(fleet: BotFleetManager, delay_sec: float = 5.
     reached_uids: set[int] = set()
     deactivated: list[int] = []
     blocked_updates: list[tuple[int, str, str]] = []
+    hinted_pairs: list[tuple[int, str]] = []
     sent_by_bot: dict[str, int] = {}
     failed_by_bot: dict[str, int] = {}
 
@@ -3386,6 +3410,8 @@ async def _send_restart_start_hint(fleet: BotFleetManager, delay_sec: float = 5.
                 sent += 1
                 b_sent += 1
                 reached_uids.add(uid)
+                if entry["username"]:
+                    hinted_pairs.append((uid, entry["username"]))
                 if b_sent % 50 == 0:
                     logger.info("🔄 [RestartHint] PROGRESS %s sent=%d/%d failed=%d", lbl, b_sent, len(items), b_fail)
                 if is_legacy and entry["username"]:
@@ -3416,9 +3442,13 @@ async def _send_restart_start_hint(fleet: BotFleetManager, delay_sec: float = 5.
     try:
         await asyncio.gather(*[_run_bot(tok, items) for tok, items in buckets.items() if items])
     except asyncio.CancelledError:
+        if hinted_pairs:
+            await record_start_hint_sent_batch(hinted_pairs)
         logger.info("🛑 [RestartHint] Cancelled during shutdown (sent so far=%d)", sent)
         raise
 
+    if hinted_pairs:
+        await record_start_hint_sent_batch(hinted_pairs)
     newly_blocked = await mark_user_bot_status_batch(blocked_updates) if blocked_updates else 0
     if legacy_uids:
         await mark_legacy_users_probed_batch(list(legacy_uids))
@@ -3431,8 +3461,8 @@ async def _send_restart_start_hint(fleet: BotFleetManager, delay_sec: float = 5.
         for lbl in dict.fromkeys(list(sent_by_bot.keys()) + list(failed_by_bot.keys()))
     )
     logger.info(
-        "✅ [RestartHint] DONE sent=%d unique_users=%d failed=%d pre_skipped=%d newly_blocked=%d removed=%d elapsed=%.2fs [%s]",
-        sent, len(reached_uids), failed, skipped_blocked, newly_blocked, len(set(deactivated)), elapsed, per_bot_log,
+        "✅ [RestartHint] DONE sent=%d unique_users=%d failed=%d pre_skipped=%d skipped_recent=%d newly_blocked=%d removed=%d elapsed=%.2fs [%s]",
+        sent, len(reached_uids), failed, skipped_blocked, skipped_recent, newly_blocked, len(set(deactivated)), elapsed, per_bot_log,
     )
 
     try:
@@ -3445,9 +3475,9 @@ async def _send_restart_start_hint(fleet: BotFleetManager, delay_sec: float = 5.
             text=(
                 "🔄 <b>Bot Restart '/start' Hint Complete!</b>\n\n"
                 f"  📬 Sent: <code>{sent:,}</code> (unique users: <code>{len(reached_uids):,}</code>)\n"
-                f"  ⏭️ Pre-Skipped Blocked: <code>{skipped_blocked:,}</code> | 🚫 Newly Blocked: <code>{newly_blocked:,}</code>\n"
-                f"  ❌ Failed: <code>{failed:,}</code> | 🔕 Deactivated Removed: <code>{len(set(deactivated)):,}</code>\n"
-                f"  ⏱️ Elapsed: <code>{elapsed:.1f}s</code>\n\n"
+                f"  ⏭️ Pre-Skipped Blocked: <code>{skipped_blocked:,}</code> | 🕒 Already Sent: <code>{skipped_recent:,}</code>\n"
+                f"  🚫 Newly Blocked: <code>{newly_blocked:,}</code> | ❌ Failed: <code>{failed:,}</code>\n"
+                f"  🔕 Deactivated Removed: <code>{len(set(deactivated)):,}</code> | ⏱️ Elapsed: <code>{elapsed:.1f}s</code>\n\n"
                 f"{bot_lines}"
             ),
             parse_mode="HTML",
@@ -3455,7 +3485,14 @@ async def _send_restart_start_hint(fleet: BotFleetManager, delay_sec: float = 5.
     except Exception:
         pass
 
-    return {"sent": sent, "unique": len(reached_uids), "failed": failed, "skipped_blocked": skipped_blocked, "newly_blocked": newly_blocked}
+    return {
+        "sent": sent,
+        "unique": len(reached_uids),
+        "failed": failed,
+        "skipped_blocked": skipped_blocked,
+        "skipped_recent": skipped_recent,
+        "newly_blocked": newly_blocked,
+    }
 
 
 async def _async_main():

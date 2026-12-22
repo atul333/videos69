@@ -1252,6 +1252,7 @@ async def _execute_scheduled_job(job: dict[str, Any], admin_bot) -> dict[str, An
     reached_uids: set[int] = set()
     deactivated: list[int] = []
     blocked_updates: list[tuple[int, str, str]] = []
+    phase2_hinted_pairs: list[tuple[int, str]] = []
     sent = 0
     welcome_sent = 0
     welcome_failed = 0
@@ -1436,6 +1437,8 @@ async def _execute_scheduled_job(job: dict[str, Any], admin_bot) -> dict[str, An
                 )
                 welcome_sent += 1
                 b_sent += 1
+                if entry["username"]:
+                    phase2_hinted_pairs.append((uid, entry["username"]))
             except Exception as w_exc:
                 welcome_failed += 1
                 b_fail += 1
@@ -1496,6 +1499,8 @@ async def _execute_scheduled_job(job: dict[str, Any], admin_bot) -> dict[str, An
                     if uids
                 ]
             )
+            if phase2_hinted_pairs:
+                await premium_sync.record_start_hint_sent_batch(phase2_hinted_pairs)
     finally:
         stop_live_event.set()
         try:
