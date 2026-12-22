@@ -138,30 +138,35 @@ CREATE TABLE IF NOT EXISTS bot_tokens (
 
 -- ── Shared users / username registry (central database) ──────────────────
 CREATE TABLE IF NOT EXISTS shared_users (
-    user_id     INTEGER PRIMARY KEY,
-    first_name  TEXT NOT NULL DEFAULT '',
-    username    TEXT,
-    started_bot TEXT NOT NULL DEFAULT '',
-    joined_date TEXT NOT NULL DEFAULT (datetime('now')),
-    last_seen   TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+    user_id       INTEGER PRIMARY KEY,
+    first_name    TEXT NOT NULL DEFAULT '',
+    username      TEXT,
+    started_bot   TEXT NOT NULL DEFAULT '',
+    legacy_probed INTEGER NOT NULL DEFAULT 0,
+    joined_date   TEXT NOT NULL DEFAULT (datetime('now')),
+    last_seen     TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_shared_users_username
     ON shared_users(username)
     WHERE username IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS bot_user_starts (
-    user_id          INTEGER NOT NULL,
-    bot_username     TEXT NOT NULL DEFAULT '',
-    username         TEXT,
-    first_name       TEXT NOT NULL DEFAULT '',
-    first_started_at TEXT NOT NULL DEFAULT (datetime('now')),
-    last_seen_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    user_id           INTEGER NOT NULL,
+    bot_username      TEXT NOT NULL DEFAULT '',
+    username          TEXT,
+    first_name        TEXT NOT NULL DEFAULT '',
+    delivery_status   TEXT NOT NULL DEFAULT 'active',
+    status_updated_at TEXT,
+    first_started_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    last_seen_at      TEXT NOT NULL DEFAULT (datetime('now')),
     PRIMARY KEY (user_id, bot_username)
 );
 CREATE INDEX IF NOT EXISTS idx_bus_username
     ON bot_user_starts(username)
     WHERE username IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_bus_status
+    ON bot_user_starts(delivery_status, bot_username);
 """
 
 
@@ -225,6 +230,7 @@ async def init_premium_sync():
         for col_def in (
             "first_name TEXT NOT NULL DEFAULT ''",
             "started_bot TEXT NOT NULL DEFAULT ''",
+            "legacy_probed INTEGER NOT NULL DEFAULT 0",
             "joined_date TEXT NOT NULL DEFAULT (datetime('now'))",
             "last_seen TEXT NOT NULL DEFAULT (datetime('now'))",
             "updated_at TEXT NOT NULL DEFAULT (datetime('now'))"
@@ -234,12 +240,31 @@ async def init_premium_sync():
             except Exception:
                 pass
 
-        # Preload known usernames & per-bot start pairs into memory so returning users cause ZERO DB I/O
+        # Migrate bot_user_starts delivery_status columns if missing
+        for col_def in (
+            "delivery_status TEXT NOT NULL DEFAULT 'active'",
+            "status_updated_at TEXT",
+        ):
+            try:
+                await db.execute(f"ALTER TABLE bot_user_starts ADD COLUMN {col_def}")
+            except Exception:
+                pass
+        try:
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_bus_status ON bot_user_starts(delivery_status, bot_username)"
+            )
+        except Exception:
+            pass
+
+        # Preload known usernames & ACTIVE per-bot start pairs into memory (blocked pairs stay uncached
+        # so if a user unblocks and interacts again, sync_user_action_fast immediately reactivates them).
         try:
             async with db.execute("SELECT user_id, username FROM shared_users") as cur:
                 async for row in cur:
                     _synced_usernames[row[0]] = row[1]
-            async with db.execute("SELECT user_id, bot_username FROM bot_user_starts") as cur:
+            async with db.execute(
+                "SELECT user_id, bot_username FROM bot_user_starts WHERE COALESCE(delivery_status, 'active') = 'active'"
+            ) as cur:
                 async for row in cur:
                     if row[1]:
                         _synced_bot_starts.add((row[0], str(row[1])))
@@ -874,15 +899,28 @@ async def _write_user_to_shared_db(
             """, (user_id, username, first_name or "", bot_clean, now_iso, now_iso, now_iso))
 
             if bot_clean:
-                await db.execute("""
-                    INSERT INTO bot_user_starts
-                        (user_id, bot_username, username, first_name, first_started_at, last_seen_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(user_id, bot_username) DO UPDATE SET
-                        username     = COALESCE(excluded.username, bot_user_starts.username),
-                        first_name   = excluded.first_name,
-                        last_seen_at = excluded.last_seen_at
-                """, (user_id, bot_clean, username, first_name or "", now_iso, now_iso))
+                cur = await db.execute("""
+                    UPDATE bot_user_starts
+                    SET username          = COALESCE(?, username),
+                        first_name        = ?,
+                        delivery_status   = 'active',
+                        status_updated_at = ?,
+                        last_seen_at      = ?
+                    WHERE user_id = ? AND LOWER(bot_username) = LOWER(?)
+                """, (username, first_name or "", now_iso, now_iso, user_id, bot_clean))
+                if cur.rowcount == 0:
+                    await db.execute("""
+                        INSERT INTO bot_user_starts
+                            (user_id, bot_username, username, first_name, delivery_status,
+                             status_updated_at, first_started_at, last_seen_at)
+                        VALUES (?, ?, ?, ?, 'active', ?, ?, ?)
+                        ON CONFLICT(user_id, bot_username) DO UPDATE SET
+                            username          = COALESCE(excluded.username, bot_user_starts.username),
+                            first_name        = excluded.first_name,
+                            delivery_status   = 'active',
+                            status_updated_at = excluded.status_updated_at,
+                            last_seen_at      = excluded.last_seen_at
+                    """, (user_id, bot_clean, username, first_name or "", now_iso, now_iso, now_iso))
 
             await db.commit()
             await db.close()
@@ -1035,8 +1073,159 @@ async def get_bot_user_counts(bot_usernames: Optional[list[str]] = None) -> dict
     return counts
 
 
-async def get_users_for_bot(bot_username: str) -> list[int]:
-    """Return unique user_ids who have started a specific bot (most recently seen first)."""
+async def get_bot_delivery_status_summary(
+    bot_usernames: Optional[list[str]] = None,
+) -> dict[str, dict[str, int]]:
+    """Return {bot_key_lower: {'active': N, 'blocked': M}} across bot_user_starts + shared_users."""
+    summary: dict[str, dict[str, int]] = {}
+    if bot_usernames:
+        for b in bot_usernames:
+            bkey = _format_bot_username(b).lower()
+            if bkey:
+                summary[bkey] = {"active": 0, "blocked": 0}
+    if not _db_ready:
+        await init_premium_sync()
+    if not _db_ready:
+        return summary
+
+    active_sets: dict[str, set[int]] = {}
+    blocked_sets: dict[str, set[int]] = {}
+    try:
+        db = await _open_db()
+        async with db.execute(
+            "SELECT user_id, bot_username, COALESCE(delivery_status, 'active') FROM bot_user_starts WHERE TRIM(COALESCE(bot_username, '')) != ''"
+        ) as cur:
+            async for row in cur:
+                uid = int(row[0])
+                bkey = _format_bot_username(row[1]).lower()
+                st = str(row[2] or "active").lower()
+                if not bkey:
+                    continue
+                if st == "active":
+                    active_sets.setdefault(bkey, set()).add(uid)
+                else:
+                    blocked_sets.setdefault(bkey, set()).add(uid)
+
+        async with db.execute(
+            "SELECT user_id, started_bot FROM shared_users WHERE TRIM(COALESCE(started_bot, '')) != ''"
+        ) as cur:
+            async for row in cur:
+                uid = int(row[0])
+                bkey = _format_bot_username(row[1]).lower()
+                if not bkey:
+                    continue
+                if uid not in blocked_sets.get(bkey, set()):
+                    active_sets.setdefault(bkey, set()).add(uid)
+        await db.close()
+
+        all_keys = set(summary.keys()) if bot_usernames is not None else (set(active_sets.keys()) | set(blocked_sets.keys()))
+        for bkey in all_keys:
+            b_set = blocked_sets.get(bkey, set())
+            a_set = active_sets.get(bkey, set()) - b_set
+            summary[bkey] = {"active": len(a_set), "blocked": len(b_set)}
+    except Exception as e:
+        print(f"⚠️ [SharedSync] get_bot_delivery_status_summary error: {e}")
+    return summary
+
+
+async def mark_user_bot_status_batch(items: list[tuple[int, str, str]]) -> int:
+    """Batch-update delivery_status ('active' | 'blocked') for (user_id, bot_username, status) pairs."""
+    if not items:
+        return 0
+    if not _db_ready:
+        await init_premium_sync()
+    if not _db_ready:
+        return 0
+
+    now_iso = _ser(_now_utc())
+    # Deduplicate keeping last status per (uid, bot_key_lower)
+    dedup: dict[tuple[int, str], tuple[int, str, str]] = {}
+    for uid, bot_raw, status_raw in items:
+        if not uid:
+            continue
+        bot_clean = _format_bot_username(bot_raw)
+        if not bot_clean:
+            continue
+        st = "active" if str(status_raw or "").lower() == "active" else "blocked"
+        dedup[(int(uid), bot_clean.lower())] = (int(uid), bot_clean, st)
+
+    if not dedup:
+        return 0
+
+    for (uid, bkey_low), (_, bot_clean, st) in dedup.items():
+        if st == "active":
+            _synced_bot_starts.add((uid, bot_clean))
+        else:
+            for existing in [p for p in list(_synced_bot_starts) if p[0] == uid and p[1].lower() == bkey_low]:
+                _synced_bot_starts.discard(existing)
+
+    updated = 0
+    async with _write_lock:
+        try:
+            db = await _open_db()
+            for uid, bot_clean, st in dedup.values():
+                cur = await db.execute(
+                    """
+                    UPDATE bot_user_starts
+                    SET delivery_status = ?, status_updated_at = ?
+                    WHERE user_id = ? AND LOWER(bot_username) = LOWER(?)
+                    """,
+                    (st, now_iso, uid, bot_clean),
+                )
+                if cur.rowcount == 0:
+                    await db.execute(
+                        """
+                        INSERT INTO bot_user_starts
+                            (user_id, bot_username, username, first_name, delivery_status,
+                             status_updated_at, first_started_at, last_seen_at)
+                        VALUES (
+                            ?, ?,
+                            (SELECT username FROM shared_users WHERE user_id = ?),
+                            COALESCE((SELECT first_name FROM shared_users WHERE user_id = ?), ''),
+                            ?, ?, ?, ?
+                        )
+                        ON CONFLICT(user_id, bot_username) DO UPDATE SET
+                            delivery_status   = excluded.delivery_status,
+                            status_updated_at = excluded.status_updated_at
+                        """,
+                        (uid, bot_clean, uid, uid, st, now_iso, now_iso, now_iso),
+                    )
+                updated += 1
+            await db.commit()
+            await db.close()
+        except Exception as e:
+            print(f"⚠️ [SharedSync] mark_user_bot_status_batch error: {e}")
+    return updated
+
+
+async def mark_user_bot_status(user_id: int, bot_username: str, status: str) -> None:
+    """Update a single (user_id, bot_username) delivery status ('active' or 'blocked')."""
+    await mark_user_bot_status_batch([(user_id, bot_username, status)])
+
+
+async def mark_legacy_users_probed_batch(user_ids: list[int]) -> None:
+    """Mark legacy shared_users rows as probed so dead legacy users aren't re-probed every broadcast."""
+    if not user_ids:
+        return
+    if not _db_ready:
+        await init_premium_sync()
+    if not _db_ready:
+        return
+    unique_ids = [(int(uid),) for uid in set(user_ids) if uid]
+    if not unique_ids:
+        return
+    async with _write_lock:
+        try:
+            db = await _open_db()
+            await db.executemany("UPDATE shared_users SET legacy_probed = 1 WHERE user_id = ?", unique_ids)
+            await db.commit()
+            await db.close()
+        except Exception as e:
+            print(f"⚠️ [SharedSync] mark_legacy_users_probed_batch error: {e}")
+
+
+async def get_users_for_bot(bot_username: str, active_only: bool = True) -> list[int]:
+    """Return unique user_ids who have started a specific bot (active deliverable users by default)."""
     bot_key = _format_bot_username(bot_username).lower()
     if not bot_key:
         return []
@@ -1045,21 +1234,35 @@ async def get_users_for_bot(bot_username: str) -> list[int]:
     if not _db_ready:
         return []
     seen: set[int] = set()
+    blocked: set[int] = set()
     ordered: list[int] = []
     try:
         db = await _open_db()
+        if active_only:
+            async with db.execute(
+                """
+                SELECT user_id
+                FROM bot_user_starts
+                WHERE LOWER(bot_username) = ? AND COALESCE(delivery_status, 'active') != 'active'
+                """,
+                (bot_key,),
+            ) as cur:
+                async for row in cur:
+                    blocked.add(int(row[0]))
+
+        status_clause = "AND COALESCE(delivery_status, 'active') = 'active'" if active_only else ""
         async with db.execute(
-            """
+            f"""
             SELECT user_id
             FROM bot_user_starts
-            WHERE LOWER(bot_username) = ?
+            WHERE LOWER(bot_username) = ? {status_clause}
             ORDER BY last_seen_at DESC
             """,
             (bot_key,),
         ) as cur:
             async for row in cur:
                 uid = int(row[0])
-                if uid not in seen:
+                if uid not in seen and uid not in blocked:
                     seen.add(uid)
                     ordered.append(uid)
 
@@ -1074,7 +1277,7 @@ async def get_users_for_bot(bot_username: str) -> list[int]:
         ) as cur:
             async for row in cur:
                 uid = int(row[0])
-                if uid not in seen:
+                if uid not in seen and uid not in blocked:
                     seen.add(uid)
                     ordered.append(uid)
         await db.close()
@@ -1083,22 +1286,31 @@ async def get_users_for_bot(bot_username: str) -> list[int]:
     return ordered
 
 
-async def get_user_bot_routes() -> dict[int, list[str]]:
-    """Return {user_id: [bot_username_lower, ...]} for all known users (most recent first).
+async def get_user_bot_routes_with_stats(active_only: bool = True) -> tuple[dict[int, list[str]], dict[str, int]]:
+    """Return (routes, stats) where routes = {user_id: [active_bot_lower, ...]}.
 
-    Users who exist only in shared_users with no bot recorded get an empty list [] so
-    cross-bot broadcast can try fallback bots automatically.
+    When active_only=True:
+      - Any (user_id, bot_username) marked 'blocked' is excluded.
+      - Any user who has ONLY blocked rows (0 active bots) or legacy_probed=1 with 0 active bots
+        is excluded completely so broadcasts never waste API calls on known-dead users.
+      - Unprobed legacy users (no bot_user_starts rows, empty started_bot, legacy_probed=0)
+        still receive [] so they are probed once across active bots.
     """
     routes: dict[int, list[str]] = {}
+    excluded_uids: set[int] = set()
+    stats: dict[str, Any] = {"skipped_blocked_pairs": 0, "skipped_dead_users": 0, "excluded_uids": excluded_uids}
     if not _db_ready:
         await init_premium_sync()
     if not _db_ready:
-        return routes
+        return routes, stats
+
+    blocked_pairs: set[tuple[int, str]] = set()
+    users_with_blocked: set[int] = set()
     try:
         db = await _open_db()
         async with db.execute(
             """
-            SELECT user_id, bot_username
+            SELECT user_id, bot_username, COALESCE(delivery_status, 'active')
             FROM bot_user_starts
             ORDER BY last_seen_at DESC
             """
@@ -1106,27 +1318,69 @@ async def get_user_bot_routes() -> dict[int, list[str]]:
             async for row in cur:
                 uid = int(row[0])
                 bkey = _format_bot_username(row[1]).lower()
+                st = str(row[2] or "active").lower()
+                if not bkey:
+                    continue
+                if active_only and st != "active":
+                    blocked_pairs.add((uid, bkey))
+                    users_with_blocked.add(uid)
+                    stats["skipped_blocked_pairs"] += 1
+                    continue
                 lst = routes.setdefault(uid, [])
-                if bkey and bkey not in lst:
+                if bkey not in lst:
                     lst.append(bkey)
 
+        # Ensure any pair marked blocked is removed even if mixed-case duplicate existed
+        if active_only and blocked_pairs:
+            for uid, bkey in blocked_pairs:
+                if uid in routes and bkey in routes[uid]:
+                    routes[uid].remove(bkey)
+                    if not routes[uid]:
+                        del routes[uid]
+
         async with db.execute(
-            "SELECT user_id, started_bot FROM shared_users ORDER BY last_seen DESC"
+            "SELECT user_id, started_bot, COALESCE(legacy_probed, 0) FROM shared_users ORDER BY last_seen DESC"
         ) as cur:
             async for row in cur:
                 uid = int(row[0])
                 bkey = _format_bot_username(row[1]).lower()
-                lst = routes.setdefault(uid, [])
-                if bkey and bkey not in lst:
-                    lst.append(bkey)
+                probed = int(row[2] or 0)
+
+                if bkey:
+                    if active_only and (uid, bkey) in blocked_pairs:
+                        if uid not in routes:
+                            excluded_uids.add(uid)
+                            stats["skipped_dead_users"] += 1
+                        continue
+                    lst = routes.setdefault(uid, [])
+                    if bkey not in lst:
+                        lst.append(bkey)
+                else:
+                    if uid in routes:
+                        continue
+                    if active_only and (uid in users_with_blocked or probed == 1):
+                        excluded_uids.add(uid)
+                        stats["skipped_dead_users"] += 1
+                        continue
+                    routes[uid] = []
+        if active_only:
+            for uid in users_with_blocked:
+                if uid not in routes:
+                    excluded_uids.add(uid)
         await db.close()
     except Exception as e:
         print(f"⚠️ [SharedSync] get_user_bot_routes error: {e}")
+    return routes, stats
+
+
+async def get_user_bot_routes(active_only: bool = True) -> dict[int, list[str]]:
+    """Return {user_id: [bot_username_lower, ...]} for deliverable users (most recent first)."""
+    routes, _ = await get_user_bot_routes_with_stats(active_only=active_only)
     return routes
 
 
 async def record_user_bot_reachable(user_id: int, bot_username: str) -> None:
-    """Record that user_id is reachable via bot_username without touching username cache."""
+    """Record that user_id is reachable (active) via bot_username without touching username cache."""
     if not user_id:
         return
     bot_clean = _format_bot_username(bot_username)
@@ -1141,21 +1395,34 @@ async def record_user_bot_reachable(user_id: int, bot_username: str) -> None:
     async with _write_lock:
         try:
             db = await _open_db()
-            await db.execute(
+            cur = await db.execute(
                 """
-                INSERT INTO bot_user_starts
-                    (user_id, bot_username, username, first_name, first_started_at, last_seen_at)
-                VALUES (
-                    ?, ?,
-                    (SELECT username FROM shared_users WHERE user_id = ?),
-                    COALESCE((SELECT first_name FROM shared_users WHERE user_id = ?), ''),
-                    ?, ?
-                )
-                ON CONFLICT(user_id, bot_username) DO UPDATE SET
-                    last_seen_at = excluded.last_seen_at
+                UPDATE bot_user_starts
+                SET delivery_status = 'active', status_updated_at = ?, last_seen_at = ?
+                WHERE user_id = ? AND LOWER(bot_username) = LOWER(?)
                 """,
-                (int(user_id), bot_clean, int(user_id), int(user_id), now_iso, now_iso),
+                (now_iso, now_iso, int(user_id), bot_clean),
             )
+            if cur.rowcount == 0:
+                await db.execute(
+                    """
+                    INSERT INTO bot_user_starts
+                        (user_id, bot_username, username, first_name, delivery_status,
+                         status_updated_at, first_started_at, last_seen_at)
+                    VALUES (
+                        ?, ?,
+                        (SELECT username FROM shared_users WHERE user_id = ?),
+                        COALESCE((SELECT first_name FROM shared_users WHERE user_id = ?), ''),
+                        'active', ?, ?, ?
+                    )
+                    ON CONFLICT(user_id, bot_username) DO UPDATE SET
+                        delivery_status   = 'active',
+                        status_updated_at = excluded.status_updated_at,
+                        last_seen_at      = excluded.last_seen_at
+                    """,
+                    (int(user_id), bot_clean, int(user_id), int(user_id), now_iso, now_iso, now_iso),
+                )
+            await db.execute("UPDATE shared_users SET legacy_probed = 1 WHERE user_id = ?", (int(user_id),))
             await db.commit()
             await db.close()
         except Exception as e:
@@ -1274,18 +1541,22 @@ async def flush_shared_users_batch(users_list: list) -> None:
 
 
 async def delete_shared_users_batch(uids: list[int]) -> None:
-    """Delete users from central DB shared_users table."""
+    """Delete deactivated users from both shared_users and bot_user_starts in central DB."""
     if not _db_ready or not uids:
         return
-    for uid in uids:
+    uid_set = {int(uid) for uid in uids if uid}
+    if not uid_set:
+        return
+    for uid in uid_set:
         _synced_usernames.pop(uid, None)
+    for pair in [p for p in list(_synced_bot_starts) if p[0] in uid_set]:
+        _synced_bot_starts.discard(pair)
+    rows = [(uid,) for uid in uid_set]
     async with _write_lock:
         try:
             db = await _open_db()
-            await db.executemany(
-                "DELETE FROM shared_users WHERE user_id = ?",
-                [(uid,) for uid in uids]
-            )
+            await db.executemany("DELETE FROM shared_users WHERE user_id = ?", rows)
+            await db.executemany("DELETE FROM bot_user_starts WHERE user_id = ?", rows)
             await db.commit()
             await db.close()
             print(f"🗑️ [SharedSync] Deleted {len(uids)} users from central DB")

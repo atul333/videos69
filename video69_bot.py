@@ -52,8 +52,12 @@ from premium_sync import (
     # Central users sync (zero-load username tracking in premium_shared.db)
     record_user_bot_start,
     record_user_bot_reachable,
+    mark_user_bot_status,
+    mark_user_bot_status_batch,
+    mark_legacy_users_probed_batch,
     get_users_for_bot,
     get_user_bot_routes,
+    get_user_bot_routes_with_stats,
     sync_user_action_fast,
     sync_existing_users_batch,
     load_all_shared_users,
@@ -166,7 +170,7 @@ _next_video_cooldown: dict[int, float] = {}
 _NEXT_VIDEO_COOLDOWN_SECONDS = 2
 
 # Daily free download limit shared across all bots (resets at 12:00 AM IST)
-DAILY_DOWNLOAD_LIMIT = max(1, int(os.getenv('DAILY_DOWNLOAD_LIMIT', '20')))
+DAILY_DOWNLOAD_LIMIT = max(1, int(os.getenv('DAILY_DOWNLOAD_LIMIT', '100')))
 _download_user_locks: dict[int, asyncio.Lock] = {}
 
 
@@ -1321,7 +1325,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
     
-    # Welcome message — 100% free watching + 20 downloads/day reset at 12:00 AM IST
+    # Welcome message — 100% free watching + 100 downloads/day reset at 12:00 AM IST
     welcome_message = (
         f"🎬 **Welcome to Videos Bot!** 🎬\n\n"
         f"Hello {first_name}! 👋\n\n"
@@ -1603,7 +1607,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif query.data.startswith('download_'):
-        # User clicked Download button — enforce shared 20/day download limit (resets 12:00 AM IST)
+        # User clicked Download button — enforce shared 100/day download limit (resets 12:00 AM IST)
         try:
             message_id = int(query.data.split('_')[1])
             user_id = query.from_user.id
@@ -1926,6 +1930,26 @@ async def handle_chat_member_update(update: Update, context: ContextTypes.DEFAUL
         else:
             ch_name = "Channel 3"
         print(f"🔔 User {user_id} left {ch_name} — cache evicted, will be blocked on next request")
+
+
+async def handle_my_chat_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Real-time block/unblock tracker: Telegram pushes MY_CHAT_MEMBER whenever a user blocks or restarts a bot."""
+    my_cm = update.my_chat_member
+    if not my_cm or not my_cm.chat or my_cm.chat.type != "private":
+        return
+    user = my_cm.from_user
+    if not user or user.is_bot:
+        return
+    bot_uname = _get_bot_username(context)
+    if not bot_uname:
+        return
+    new_status = getattr(my_cm.new_chat_member, "status", "")
+    if new_status in ("kicked", "left"):
+        await mark_user_bot_status(user.id, bot_uname, "blocked")
+        logger.info("🚫 [@%s] User %d blocked/stopped bot — marked blocked in shared DB", bot_uname, user.id)
+    elif new_status == "member":
+        await mark_user_bot_status(user.id, bot_uname, "active")
+        logger.info("✅ [@%s] User %d unblocked/restarted bot — marked active in shared DB", bot_uname, user.id)
 
 
 # ──────────────────────────────────────────────────────────────
@@ -2676,6 +2700,7 @@ async def handle_post_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     sent = 0
     failed = 0
     deactivated: list[int] = []
+    blocked_updates: list[tuple[int, str, str]] = []
     cross_bot_warning: str | None = None
 
     for uid in user_ids:
@@ -2702,8 +2727,12 @@ async def handle_post_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             kind = _classify_delivery_error(exc)
             if kind == "deactivated":
                 deactivated.append(uid)
+            elif kind == "unreachable" and target["username"]:
+                blocked_updates.append((uid, target["username"], "blocked"))
             logger.info("⚠️ [Post %s] %s uid=%d failed (%s): %s", bc_id, bot_disp, uid, kind, exc)
 
+    if blocked_updates:
+        await mark_user_bot_status_batch(blocked_updates)
     if deactivated:
         batch_remove_users(deactivated)
 
@@ -2765,11 +2794,13 @@ async def handle_broadcast_message(update: Update, context: ContextTypes.DEFAULT
     bots_by_key = {b["key"]: b for b in active_bots if b["key"]}
     bot_by_token: dict[str, dict] = {b["token"]: b for b in active_bots}
 
-    routes = await get_user_bot_routes()
-    all_uids = list(dict.fromkeys(list(routes.keys()) + get_all_user_ids()))
+    routes, route_stats = await get_user_bot_routes_with_stats(active_only=True)
+    excluded_uids = route_stats.get("excluded_uids") or set()
+    extra_local = [u for u in get_all_user_ids() if u not in routes and u not in excluded_uids]
+    all_uids = list(dict.fromkeys(list(routes.keys()) + extra_local))
     total_users = len(all_uids)
     if not total_users:
-        await message.reply_text("⚠️ No users in database to broadcast to.")
+        await message.reply_text("⚠️ No active deliverable users in database to broadcast to.")
         return ConversationHandler.END
 
     # Build per-bot target buckets: every user is added to ALL active bots they started.
@@ -2818,6 +2849,7 @@ async def handle_broadcast_message(update: Update, context: ContextTypes.DEFAULT
     failed = 0
     deactivated: list[int] = []
     blocked_single: list[int] = []
+    blocked_updates: list[tuple[int, str, str]] = []
     cross_bot_warning: str | None = None
     is_single_bot = len(active_bots) <= 1
 
@@ -2887,6 +2919,8 @@ async def handle_broadcast_message(update: Update, context: ContextTypes.DEFAULT
                 else:
                     failed += 1
                     b_failed += 1
+                    if kind == "unreachable" and entry["username"]:
+                        blocked_updates.append((uid, entry["username"], "blocked"))
                     if is_single_bot and "blocked by the user" in str(exc).lower():
                         blocked_single.append(uid)
                     logger.info("⚠️ [Broadcast %s] %s uid=%d failed (%s): %s", bc_id, lbl, uid, kind, exc)
@@ -2910,6 +2944,11 @@ async def handle_broadcast_message(update: Update, context: ContextTypes.DEFAULT
     for uid in legacy_uids:
         if uid not in reached_uids:
             failed += 1
+
+    if blocked_updates:
+        await mark_user_bot_status_batch(blocked_updates)
+    if legacy_uids:
+        await mark_legacy_users_probed_batch(list(legacy_uids))
 
     to_remove = list(dict.fromkeys(deactivated + blocked_single))
     if to_remove:
@@ -3156,6 +3195,10 @@ def _register_bot_handlers(application: Application, fleet_manager: BotFleetMana
     application.add_handler(ChatMemberHandler(
         handle_chat_member_update,
         ChatMemberHandler.CHAT_MEMBER
+    ))
+    application.add_handler(ChatMemberHandler(
+        handle_my_chat_member_update,
+        ChatMemberHandler.MY_CHAT_MEMBER
     ))
 
     if fleet_manager is not None and slot is not None:

@@ -108,6 +108,10 @@ BROADCAST_RATE_PER_SEC = max(1, int(os.getenv("BROADCAST_RATE_PER_SEC", "10")))
 BROADCAST_MIN_INTERVAL = 1.0 / BROADCAST_RATE_PER_SEC
 BROADCAST_TTL_HOURS = max(1, int(os.getenv("BROADCAST_TTL_HOURS", "24")))
 SLOT_DURATION_HOURS = max(1, int(os.getenv("BROADCAST_SLOT_DURATION_HOURS", str(BROADCAST_TTL_HOURS))))
+DAILY_DOWNLOAD_LIMIT = max(1, int(os.getenv("DAILY_DOWNLOAD_LIMIT", "100")))
+SEND_WELCOME_AFTER_BROADCAST = str(
+    os.getenv("SEND_WELCOME_AFTER_BROADCAST", "1")
+).strip().lower() not in ("0", "false", "no", "off")
 LIVE_STATUS_INTERVAL_SEC = max(2.0, float(os.getenv("BROADCAST_LIVE_UPDATE_SEC", "3.0")))
 SCHEDULER_POLL_SEC = max(5, int(os.getenv("BROADCAST_SCHEDULER_POLL_SEC", "10")))
 _TELEGRAM_MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024  # 20 MB Bot API download limit
@@ -124,6 +128,7 @@ _db_ready = False
 _db_path_override: Optional[str] = None
 _scheduler_task: Optional[asyncio.Task] = None
 _broadcast_app: Optional[Application] = None
+_check_users_running: bool = False
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -818,6 +823,9 @@ def _classify_delivery_error(err: Exception) -> str:
             "bot was blocked",
             "have no rights",
             "user not found",
+            "user_is_blocked",
+            "chat_write_forbidden",
+            "bot was kicked",
         )
     ):
         return "unreachable"
@@ -1156,6 +1164,15 @@ _bot_pool = _VideoBotClientPool()
 #  SCHEDULED BROADCAST EXECUTION & 24-HOUR AUTO-DELETE ENGINE (LIVE UPDATES!)
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _build_post_broadcast_hint() -> tuple[str, InlineKeyboardMarkup]:
+    """Build a compact, non-intrusive '/start' hint sent in Phase 2 after broadcast finishes."""
+    text = "🎬 Want to watch videos? Press /start or tap below 👇"
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🎬 Watch Videos", callback_data="next_video")]
+    ])
+    return text, kb
+
+
 async def _execute_scheduled_job(job: dict[str, Any], admin_bot) -> dict[str, Any]:
     """Send a scheduled broadcast across ALL active video bots with live status updates."""
     job_id = job["job_id"]
@@ -1176,7 +1193,9 @@ async def _execute_scheduled_job(job: dict[str, Any], admin_bot) -> dict[str, An
                 pass
         return {"ok": False, "error": err}
 
-    routes = await premium_sync.get_user_bot_routes()
+    routes, route_stats = await premium_sync.get_user_bot_routes_with_stats(active_only=True)
+    skipped_blocked_pairs = int(route_stats.get("skipped_blocked_pairs") or 0)
+    skipped_dead_users = int(route_stats.get("skipped_dead_users") or 0)
     bots_by_key = {b["key"]: b for b in target_bots if b["key"]}
     bot_by_token = {b["token"]: b for b in target_bots}
 
@@ -1232,7 +1251,13 @@ async def _execute_scheduled_job(job: dict[str, Any], admin_bot) -> dict[str, An
     deliveries: list[tuple[str, int, int]] = []
     reached_uids: set[int] = set()
     deactivated: list[int] = []
+    blocked_updates: list[tuple[int, str, str]] = []
     sent = 0
+    welcome_sent = 0
+    welcome_failed = 0
+    welcome_done = 0
+    welcome_total = 0
+    current_phase = 1  # 1 = Promo Broadcast, 2 = Compact /start Hint Follow-Up
     failed = 0
     processed = 0
     cross_bot_warning: Optional[str] = None
@@ -1240,21 +1265,44 @@ async def _execute_scheduled_job(job: dict[str, Any], admin_bot) -> dict[str, An
 
     queue_log = ", ".join(f"{k}={v}" for k, v in queue_counts.items())
     logger.info(
-        "📣 [ScheduledBC %s] START label='%s' kind=%s bots=%d unique_users=%d legacy=%d queued=%d rate=%d/s/bot [%s]",
+        "📣 [ScheduledBC %s] START label='%s' kind=%s bots=%d active_users=%d legacy=%d skipped_blocked=%d queued=%d rate=%d/s/bot [%s]",
         job_id, label, msg_kind, len(target_bots), total_unique_target_users,
-        len(legacy_uids), total_queued, BROADCAST_RATE_PER_SEC, queue_log,
+        len(legacy_uids), skipped_blocked_pairs, total_queued, BROADCAST_RATE_PER_SEC, queue_log,
     )
 
     def _render_live_text() -> str:
         elapsed_s = int(_time.monotonic() - t_start)
+        skip_line = (
+            f"⏭️ <b>Pre-Skipped Blocked/Dead:</b> <code>{skipped_blocked_pairs:,}</code>\n"
+            if skipped_blocked_pairs else ""
+        )
+        if current_phase == 2:
+            bar = _progress_bar(welcome_done, welcome_total)
+            return (
+                "🎬 <b>PHASE 2/2 — SENDING /start HINT (LIVE)</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"🆔 <b>Job ID:</b> <code>{html.escape(job_id)}</code>\n"
+                f"✅ <b>Phase 1 Promo Delivered:</b> <code>{sent:,}</code> (unique: <code>{len(reached_uids):,}</code>)\n"
+                f"⚡ <b>Speed:</b> {BROADCAST_RATE_PER_SEC} users/sec per bot\n\n"
+                f"📊 <b>Phase 2 Progress:</b> <code>{bar}</code>\n"
+                f"💬 <b>Hints Sent:</b> <code>{welcome_sent:,}</code> / <code>{welcome_total:,}</code>"
+                + (f" (fail: <code>{welcome_failed:,}</code>)" if welcome_failed else "")
+                + f"\n⏱️ <b>Elapsed:</b> <code>{elapsed_s}s</code>"
+            )
+
         bar = _progress_bar(processed, total_queued)
         bot_lines = "\n".join(
             f"  • {html.escape(lbl)}: <code>{sent_by_bot[lbl]:,}/{queue_counts[lbl]:,}</code> sent"
             + (f" (fail: <code>{failed_by_bot[lbl]}</code>)" if failed_by_bot[lbl] else "")
             for lbl in queue_counts
         )
+        phase_title = (
+            "📡 <b>PHASE 1/2 — BROADCAST IN PROGRESS (LIVE)</b>"
+            if SEND_WELCOME_AFTER_BROADCAST
+            else "📡 <b>BROADCAST IN PROGRESS — LIVE STATUS</b>"
+        )
         return (
-            "📡 <b>BROADCAST IN PROGRESS — LIVE STATUS</b>\n"
+            f"{phase_title}\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
             f"🆔 <b>Job ID:</b> <code>{html.escape(job_id)}</code>\n"
             f"⏰ <b>Slot:</b> {html.escape(format_ist(job.get('start_dt')))}\n"
@@ -1262,6 +1310,7 @@ async def _execute_scheduled_job(job: dict[str, Any], admin_bot) -> dict[str, An
             f"📊 <b>Progress:</b> <code>{bar}</code>\n"
             f"📬 <b>Sent:</b> <code>{sent:,}</code> / <code>{total_queued:,}</code> "
             f"(unique users: <code>{len(reached_uids):,}</code>)\n"
+            f"{skip_line}"
             f"❌ <b>Failed:</b> <code>{failed:,}</code>\n"
             f"⏱️ <b>Elapsed:</b> <code>{elapsed_s}s</code>\n\n"
             f"🤖 <b>Per-Bot Live Breakdown:</b>\n{bot_lines}"
@@ -1324,6 +1373,7 @@ async def _execute_scheduled_job(job: dict[str, Any], admin_bot) -> dict[str, An
                 sent += 1
                 sent_by_bot[lbl] += 1
                 reached_uids.add(uid)
+
                 if sent_by_bot[lbl] % 25 == 0:
                     logger.info(
                         "📣 [ScheduledBC %s] PROGRESS %s sent=%d/%d failed=%d",
@@ -1352,6 +1402,8 @@ async def _execute_scheduled_job(job: dict[str, Any], admin_bot) -> dict[str, An
                 else:
                     failed += 1
                     failed_by_bot[lbl] += 1
+                    if kind == "unreachable" and entry["username"]:
+                        blocked_updates.append((uid, entry["username"], "blocked"))
             finally:
                 if done_by_bot[lbl] < len(items):
                     done_by_bot[lbl] += 1
@@ -1362,8 +1414,88 @@ async def _execute_scheduled_job(job: dict[str, Any], admin_bot) -> dict[str, An
             job_id, lbl, sent_by_bot[lbl], failed_by_bot[lbl], len(items), _time.monotonic() - b_t0,
         )
 
+    async def _run_followup_bucket(bot_tok: str, uids: list[int], hint_text: str, hint_kb: InlineKeyboardMarkup) -> None:
+        nonlocal welcome_sent, welcome_failed, welcome_done
+        entry = bot_by_token[bot_tok]
+        lbl = _bot_lbl(entry)
+        bot_obj = entry["bot"]
+        b_sent = 0
+        b_fail = 0
+        b_t0 = _time.monotonic()
+        for uid in uids:
+            try:
+                await _call_with_rate_limit(
+                    bot_tok,
+                    lambda b=bot_obj, uid=uid: b.send_message(
+                        chat_id=uid,
+                        text=hint_text,
+                        parse_mode="HTML",
+                        reply_markup=hint_kb,
+                    ),
+                    log_label=f"StartHint {job_id} {lbl}",
+                )
+                welcome_sent += 1
+                b_sent += 1
+            except Exception as w_exc:
+                welcome_failed += 1
+                b_fail += 1
+                logger.warning("⚠️ [ScheduledBC %s] Phase2 %s uid=%d failed: %s", job_id, lbl, uid, w_exc)
+            finally:
+                welcome_done += 1
+        logger.info(
+            "🎬 [ScheduledBC %s] PHASE2 BOT DONE %s sent=%d failed=%d elapsed=%.2fs",
+            job_id, lbl, b_sent, b_fail, _time.monotonic() - b_t0,
+        )
+
     try:
+        # ── PHASE 1: Send broadcast promo across all active bots at 10/sec/bot ──
         await asyncio.gather(*[_run_bucket(btok, items) for btok, items in buckets.items() if items])
+
+        for uid in legacy_uids:
+            if uid not in reached_uids:
+                failed += 1
+
+        newly_blocked_cnt = 0
+        if blocked_updates:
+            newly_blocked_cnt = await premium_sync.mark_user_bot_status_batch(blocked_updates)
+        if legacy_uids:
+            await premium_sync.mark_legacy_users_probed_batch(list(legacy_uids))
+
+        unique_deactivated = list(dict.fromkeys(deactivated))
+        if unique_deactivated:
+            await premium_sync.delete_shared_users_batch(unique_deactivated)
+
+        # Persist promo deliveries immediately so 24h auto-delete is guaranteed even before Phase 2
+        delete_at = await mark_job_live(
+            job_id=job_id,
+            deliveries=deliveries,
+            sent_count=sent,
+            unique_users=len(reached_uids),
+            failed_count=failed,
+            ttl_hours=BROADCAST_TTL_HOURS,
+            status_chat_id=ADMIN_USER_ID if status_msg else None,
+            status_message_id=status_msg.message_id if status_msg else None,
+        )
+
+        # ── PHASE 2: After promo finishes, send compact '/start' hint at 10/sec/bot ──
+        if SEND_WELCOME_AFTER_BROADCAST and deliveries:
+            followup_by_bot: dict[str, list[int]] = {}
+            for tok, uid, _ in deliveries:
+                followup_by_bot.setdefault(tok, []).append(uid)
+            welcome_total = len(deliveries)
+            current_phase = 2
+            hint_text, hint_kb = _build_post_broadcast_hint()
+            logger.info(
+                "🎬 [ScheduledBC %s] PHASE2 START sending compact /start hint to %d delivered chats across %d bots at %d/s/bot",
+                job_id, welcome_total, len(followup_by_bot), BROADCAST_RATE_PER_SEC,
+            )
+            await asyncio.gather(
+                *[
+                    _run_followup_bucket(btok, uids, hint_text, hint_kb)
+                    for btok, uids in followup_by_bot.items()
+                    if uids
+                ]
+            )
     finally:
         stop_live_event.set()
         try:
@@ -1371,30 +1503,12 @@ async def _execute_scheduled_job(job: dict[str, Any], admin_bot) -> dict[str, An
         except Exception:
             pass
 
-    for uid in legacy_uids:
-        if uid not in reached_uids:
-            failed += 1
-
-    unique_deactivated = list(dict.fromkeys(deactivated))
-    if unique_deactivated:
-        await premium_sync.delete_shared_users_batch(unique_deactivated)
-
     elapsed = _time.monotonic() - t_start
-    delete_at = await mark_job_live(
-        job_id=job_id,
-        deliveries=deliveries,
-        sent_count=sent,
-        unique_users=len(reached_uids),
-        failed_count=failed,
-        ttl_hours=BROADCAST_TTL_HOURS,
-        status_chat_id=ADMIN_USER_ID if status_msg else None,
-        status_message_id=status_msg.message_id if status_msg else None,
-    )
 
     per_bot_log = ", ".join(f"{lbl}=sent:{sent_by_bot[lbl]}/fail:{failed_by_bot[lbl]}" for lbl in queue_counts)
     logger.info(
-        "✅ [ScheduledBC %s] DONE messages_sent=%d unique_users=%d failed=%d removed=%d elapsed=%.2fs auto_delete='%s' [%s]",
-        job_id, sent, len(reached_uids), failed, len(unique_deactivated), elapsed, format_ist(delete_at), per_bot_log,
+        "✅ [ScheduledBC %s] DONE messages_sent=%d start_hint_sent=%d unique_users=%d failed=%d pre_skipped=%d newly_blocked=%d removed=%d elapsed=%.2fs auto_delete='%s' [%s]",
+        job_id, sent, welcome_sent, len(reached_uids), failed, skipped_blocked_pairs, newly_blocked_cnt, len(unique_deactivated), elapsed, format_ist(delete_at), per_bot_log,
     )
 
     bot_summary = "\n".join(
@@ -1402,11 +1516,23 @@ async def _execute_scheduled_job(job: dict[str, Any], admin_bot) -> dict[str, An
         for lbl in queue_counts
     )
     warn_line = f"\n⚠️ {html.escape(cross_bot_warning)}\n" if cross_bot_warning else ""
+    welcome_line = (
+        f"🎬 <b>Phase 2 '/start' Hint Sent:</b> <code>{welcome_sent:,}</code> (kept permanently)\n"
+        if SEND_WELCOME_AFTER_BROADCAST else ""
+    )
+    status_clean_line = (
+        f"⏭️ <b>Pre-Skipped Blocked/Dead:</b> <code>{skipped_blocked_pairs:,}</code>"
+        + (f" | 🚫 <b>Newly Marked Blocked:</b> <code>{newly_blocked_cnt:,}</code>" if newly_blocked_cnt else "")
+        + "\n"
+        if (skipped_blocked_pairs or newly_blocked_cnt) else ""
+    )
     final_text = (
         "✅ <b>BROADCAST COMPLETE!</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         f"🆔 <b>Job ID:</b> <code>{html.escape(job_id)}</code>\n"
         f"📬 <b>Messages Sent:</b> <code>{sent:,}</code> (unique users: <code>{len(reached_uids):,}</code>)\n"
+        f"{welcome_line}"
+        f"{status_clean_line}"
         f"❌ <b>Failed:</b> <code>{failed:,}</code> | 🔕 <b>Deactivated Removed:</b> <code>{len(unique_deactivated):,}</code>\n"
         f"⚡ <b>Rate Limit:</b> <code>{BROADCAST_RATE_PER_SEC} users/sec per bot</code>\n"
         f"⏱️ <b>Time Taken:</b> <code>{elapsed:.1f}s</code>\n"
@@ -1665,6 +1791,239 @@ async def _reply_or_edit(update: Update, text: str, reply_markup=None):
     return None
 
 
+async def _run_user_status_check(admin_bot) -> dict[str, int]:
+    """Silently check active user reachability across all video bots via send_chat_action('typing').
+
+    Sends ZERO messages and ZERO notifications to users. Marks blocked/unreachable pairs as
+    'blocked' and removes deactivated accounts so future broadcasts deliver cleanly with minimal failures.
+    """
+    global _check_users_running
+    if _check_users_running:
+        return {"already_running": 1}
+    _check_users_running = True
+    try:
+        target_bots = await _bot_pool.get_active_video_bots()
+        if not target_bots:
+            if admin_bot is not None:
+                await admin_bot.send_message(
+                    chat_id=ADMIN_USER_ID,
+                    text="⚠️ No active video bots found in <code>.env</code> to check.",
+                    parse_mode="HTML",
+                )
+            return {"active": 0, "blocked": 0, "deactivated": 0}
+
+        routes, route_stats = await premium_sync.get_user_bot_routes_with_stats(active_only=True)
+        pre_skipped = int(route_stats.get("skipped_blocked_pairs") or 0)
+        bots_by_key = {b["key"]: b for b in target_bots if b["key"]}
+        bot_by_token = {b["token"]: b for b in target_bots}
+
+        buckets: dict[str, list[tuple[int, bool]]] = {b["token"]: [] for b in target_bots}
+        legacy_uids: set[int] = set()
+        for uid, known_keys in routes.items():
+            clean_keys = [k for k in known_keys if k != "@videos69_broadcast_bot"]
+            if known_keys and not clean_keys:
+                continue
+            matched: list[dict[str, Any]] = []
+            for k in clean_keys:
+                entry = bots_by_key.get(k)
+                if entry is not None and entry not in matched:
+                    matched.append(entry)
+            if matched:
+                for entry in matched:
+                    buckets[entry["token"]].append((uid, False))
+            else:
+                legacy_uids.add(uid)
+                for entry in target_bots:
+                    buckets[entry["token"]].append((uid, True))
+
+        total_checks = sum(len(v) for v in buckets.values())
+        if total_checks == 0:
+            if admin_bot is not None:
+                await admin_bot.send_message(
+                    chat_id=ADMIN_USER_ID,
+                    text=f"✅ No active users queued to check (already pre-skipped: <code>{pre_skipped:,}</code> blocked pairs).",
+                    parse_mode="HTML",
+                )
+            return {"active": 0, "blocked": 0, "deactivated": 0}
+
+        def _bot_lbl(entry: dict[str, Any]) -> str:
+            return f"@{entry['username']}" if entry["username"] else f"Slot #{entry['slot']}"
+
+        queue_counts = {_bot_lbl(bot_by_token[tok]): len(items) for tok, items in buckets.items() if items}
+        active_by_bot: dict[str, int] = {lbl: 0 for lbl in queue_counts}
+        blocked_by_bot: dict[str, int] = {lbl: 0 for lbl in queue_counts}
+        checked = 0
+        total_active = 0
+        total_blocked = 0
+        deactivated: list[int] = []
+        blocked_updates: list[tuple[int, str, str]] = []
+        t_start = _time.monotonic()
+
+        logger.info(
+            "🔍 [CheckUsers] START bots=%d checks=%d legacy=%d pre_skipped=%d rate=%d/s/bot",
+            len(target_bots), total_checks, len(legacy_uids), pre_skipped, BROADCAST_RATE_PER_SEC,
+        )
+
+        def _render_check_live() -> str:
+            elapsed_s = int(_time.monotonic() - t_start)
+            bar = _progress_bar(checked, total_checks)
+            bot_lines = "\n".join(
+                f"  • {html.escape(lbl)}: ✅ <code>{active_by_bot[lbl]:,}</code> | 🚫 <code>{blocked_by_bot[lbl]:,}</code> / <code>{queue_counts[lbl]:,}</code>"
+                for lbl in queue_counts
+            )
+            return (
+                "🔍 <b>CHECKING USER STATUS (SILENT) — LIVE</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"📊 <b>Progress:</b> <code>{bar}</code> (<code>{checked:,}/{total_checks:,}</code>)\n"
+                f"✅ <b>Deliverable Active:</b> <code>{total_active:,}</code>\n"
+                f"🚫 <b>Blocked / Unreachable:</b> <code>{total_blocked:,}</code>\n"
+                f"🔕 <b>Deactivated:</b> <code>{len(set(deactivated)):,}</code> | ⏱️ <code>{elapsed_s}s</code>\n\n"
+                f"🤖 <b>Per-Bot Breakdown:</b>\n{bot_lines}"
+            )
+
+        status_msg = None
+        if admin_bot is not None:
+            try:
+                status_msg = await admin_bot.send_message(
+                    chat_id=ADMIN_USER_ID,
+                    text=_render_check_live(),
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+
+        stop_evt = asyncio.Event()
+
+        async def _check_updater() -> None:
+            last_txt = ""
+            while not stop_evt.is_set():
+                try:
+                    await asyncio.wait_for(stop_evt.wait(), timeout=LIVE_STATUS_INTERVAL_SEC)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+                if admin_bot is None or status_msg is None:
+                    continue
+                txt = _render_check_live()
+                if txt == last_txt:
+                    continue
+                try:
+                    await admin_bot.edit_message_text(
+                        chat_id=ADMIN_USER_ID, message_id=status_msg.message_id, text=txt, parse_mode="HTML"
+                    )
+                    last_txt = txt
+                except Exception:
+                    pass
+
+        upd_task = asyncio.create_task(_check_updater())
+
+        async def _probe_bucket(bot_tok: str, items: list[tuple[int, bool]]) -> None:
+            nonlocal checked, total_active, total_blocked
+            entry = bot_by_token[bot_tok]
+            lbl = _bot_lbl(entry)
+            bot_obj = entry["bot"]
+            for uid, is_legacy in items:
+                try:
+                    await _call_with_rate_limit(
+                        bot_tok,
+                        lambda b=bot_obj, uid=uid: b.send_chat_action(chat_id=uid, action="typing"),
+                        log_label=f"CheckUsers {lbl}",
+                    )
+                    total_active += 1
+                    active_by_bot[lbl] += 1
+                    if is_legacy and entry["username"]:
+                        await premium_sync.record_user_bot_reachable(uid, entry["username"])
+                except Exception as exc:
+                    kind = _classify_delivery_error(exc)
+                    if kind == "deactivated":
+                        deactivated.append(uid)
+                        if not is_legacy:
+                            total_blocked += 1
+                            blocked_by_bot[lbl] += 1
+                    elif kind == "unreachable":
+                        if not is_legacy:
+                            total_blocked += 1
+                            blocked_by_bot[lbl] += 1
+                            if entry["username"]:
+                                blocked_updates.append((uid, entry["username"], "blocked"))
+                finally:
+                    checked += 1
+
+        try:
+            await asyncio.gather(*[_probe_bucket(btok, items) for btok, items in buckets.items() if items])
+        finally:
+            stop_evt.set()
+            try:
+                await upd_task
+            except Exception:
+                pass
+
+        marked_blocked = await premium_sync.mark_user_bot_status_batch(blocked_updates) if blocked_updates else 0
+        if legacy_uids:
+            await premium_sync.mark_legacy_users_probed_batch(list(legacy_uids))
+        unique_deactivated = list(dict.fromkeys(deactivated))
+        if unique_deactivated:
+            await premium_sync.delete_shared_users_batch(unique_deactivated)
+
+        elapsed = _time.monotonic() - t_start
+        logger.info(
+            "✅ [CheckUsers] DONE active=%d marked_blocked=%d deactivated_removed=%d elapsed=%.2fs",
+            total_active, marked_blocked, len(unique_deactivated), elapsed,
+        )
+
+        bot_summary = "\n".join(
+            f"  • {html.escape(lbl)}: ✅ <code>{active_by_bot[lbl]:,}</code> active | 🚫 <code>{blocked_by_bot[lbl]:,}</code> blocked"
+            for lbl in queue_counts
+        )
+        done_text = (
+            "✅ <b>USER STATUS CHECK COMPLETE!</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"✅ <b>Verified Deliverable:</b> <code>{total_active:,}</code>\n"
+            f"🚫 <b>Marked Blocked (will skip next broadcast):</b> <code>{marked_blocked:,}</code>\n"
+            f"🔕 <b>Deactivated Removed:</b> <code>{len(unique_deactivated):,}</code>\n"
+            f"⏭️ <b>Previously Blocked (already skipped):</b> <code>{pre_skipped:,}</code>\n"
+            f"⏱️ <b>Time Taken:</b> <code>{elapsed:.1f}s</code>\n\n"
+            f"🤖 <b>Per-Bot Active Users Ready for Broadcast:</b>\n{bot_summary}"
+        )
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📅 Schedule Clean Broadcast", callback_data="bc_schedule_start")],
+            [InlineKeyboardButton("⬅️ Main Menu", callback_data="bc_menu")],
+        ])
+        if admin_bot is not None:
+            try:
+                if status_msg is not None:
+                    await admin_bot.edit_message_text(
+                        chat_id=ADMIN_USER_ID, message_id=status_msg.message_id,
+                        text=done_text, parse_mode="HTML", reply_markup=kb,
+                    )
+                else:
+                    await admin_bot.send_message(
+                        chat_id=ADMIN_USER_ID, text=done_text, parse_mode="HTML", reply_markup=kb
+                    )
+            except Exception:
+                pass
+        return {"active": total_active, "blocked": marked_blocked, "deactivated": len(unique_deactivated)}
+    finally:
+        _check_users_running = False
+
+
+async def check_users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin-only /checkusers — silently verify deliverable vs blocked users before broadcasting."""
+    user = update.effective_user
+    if not user or not _is_admin(user.id):
+        await _deny_non_admin(update)
+        return
+    if _check_users_running:
+        if update.callback_query:
+            await update.callback_query.answer("⏳ A user status check is already running!", show_alert=True)
+        elif update.effective_message:
+            await update.effective_message.reply_text("⏳ A user status check is already running.")
+        return
+    if update.callback_query:
+        await update.callback_query.answer("🔍 Starting silent user status check...")
+    asyncio.create_task(_run_user_status_check(context.bot))
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Admin-only /start — show broadcast control dashboard."""
     user = update.effective_user
@@ -1681,12 +2040,14 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     live_cnt = sum(1 for j in jobs if j["status"] == "live")
 
     bot_names = [b["username"] for b in video_bots if b["username"]]
-    counts = await premium_sync.get_bot_user_counts(bot_names) if bot_names else {}
-    total_impressions = sum(counts.values())
+    status_map = await premium_sync.get_bot_delivery_status_summary(bot_names) if bot_names else {}
+    total_active = sum(v["active"] for v in status_map.values())
+    total_blocked = sum(v["blocked"] for v in status_map.values())
 
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("📅 Schedule Broadcast (Select Slot)", callback_data="bc_schedule_start")],
         [InlineKeyboardButton("🚀 Send Broadcast Now", callback_data="bc_send_now_start")],
+        [InlineKeyboardButton("🔍 Check & Clean User Status (Silent)", callback_data="bc_check_users")],
         [InlineKeyboardButton(f"📋 Scheduled ({sched_cnt}) & Live ({live_cnt})", callback_data="bc_list_jobs")],
         [InlineKeyboardButton(f"🤖 Target Video Bots ({len(video_bots)})", callback_data="bc_list_bots")],
     ])
@@ -1694,7 +2055,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "📣 <b>ADMIN BROADCAST CONTROL PANEL</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         f"🤖 <b>Active Video Bots:</b> <code>{len(video_bots)}</code>\n"
-        f"👥 <b>Total Bot Users:</b> <code>{total_impressions:,}</code>\n"
+        f"✅ <b>Deliverable Users:</b> <code>{total_active:,}</code> | 🚫 <b>Blocked (auto-skipped):</b> <code>{total_blocked:,}</code>\n"
         f"📅 <b>Scheduled Jobs:</b> <code>{sched_cnt}</code> | 🚀 <b>Live (24h):</b> <code>{live_cnt}</code>\n"
         f"⚡ <b>Send Speed:</b> <code>{BROADCAST_RATE_PER_SEC} users/sec per bot</code>\n"
         f"🧹 <b>Auto-Delete:</b> After <b>{BROADCAST_TTL_HOURS} hours</b> automatically from all bots\n"
@@ -1702,14 +2063,15 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "<b>Commands:</b>\n"
         "  • /schedule — Select slot &amp; schedule broadcast\n"
         "  • /now — Send broadcast immediately\n"
+        "  • /checkusers — Silently check &amp; clean blocked/dead users\n"
         "  • /jobs — View, cancel, or early-delete broadcasts\n"
-        "  • /bots — Check active video bots &amp; user counts"
+        "  • /bots — Check active video bots &amp; active/blocked counts"
     )
     await _reply_or_edit(update, text, reply_markup=kb)
 
 
 async def bots_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin-only /bots — list active video bots discovered from .env + live user counts."""
+    """Admin-only /bots — list active video bots discovered from .env + active/blocked user counts."""
     user = update.effective_user
     if not user or not _is_admin(user.id):
         await _deny_non_admin(update)
@@ -1726,20 +2088,27 @@ async def bots_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         )
         return
 
-    counts = await premium_sync.get_bot_user_counts([b["username"] for b in video_bots if b["username"]])
+    status_map = await premium_sync.get_bot_delivery_status_summary([b["username"] for b in video_bots if b["username"]])
     lines = ["🤖 <b>ACTIVE TARGET VIDEO BOTS</b>\n"]
-    total = 0
+    total_active = 0
+    total_blocked = 0
     for b in video_bots:
         uname = b["username"] or "(unknown)"
-        cnt = int(counts.get(f"@{uname.lower()}", 0))
-        total += cnt
+        st = status_map.get(f"@{uname.lower()}", {"active": 0, "blocked": 0})
+        a_cnt = int(st["active"])
+        b_cnt = int(st["blocked"])
+        total_active += a_cnt
+        total_blocked += b_cnt
         lines.append(
-            f"  • <b>#{b['slot']}</b> @{html.escape(uname)} — <code>{cnt:,}</code> users "
-            f"[<code>{html.escape(mask_token(b['token']))}</code>]"
+            f"  • <b>#{b['slot']}</b> @{html.escape(uname)} — ✅ <code>{a_cnt:,}</code> active | 🚫 <code>{b_cnt:,}</code> blocked"
         )
-    lines.append(f"\n📬 <b>Total Reach (all bots):</b> <code>{total:,}</code>")
+    lines.append(
+        f"\n📬 <b>Deliverable Reach:</b> <code>{total_active:,}</code> active "
+        f"(<code>{total_blocked:,}</code> blocked skipped)"
+    )
 
     kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔍 Check & Clean User Status", callback_data="bc_check_users")],
         [InlineKeyboardButton("📅 Schedule Broadcast", callback_data="bc_schedule_start")],
         [InlineKeyboardButton("⬅️ Main Menu", callback_data="bc_menu")],
     ])
@@ -2242,10 +2611,12 @@ def build_application(token: str) -> Application:
     app.add_handler(CommandHandler(["start", "menu", "help"], start_command))
     app.add_handler(CommandHandler(["jobs", "list"], jobs_command))
     app.add_handler(CommandHandler("bots", bots_command))
+    app.add_handler(CommandHandler("checkusers", check_users_command))
 
     app.add_handler(CallbackQueryHandler(start_command, pattern=r"^bc_menu$"))
     app.add_handler(CallbackQueryHandler(jobs_command, pattern=r"^bc_list_jobs$"))
     app.add_handler(CallbackQueryHandler(bots_command, pattern=r"^bc_list_bots$"))
+    app.add_handler(CallbackQueryHandler(check_users_command, pattern=r"^bc_check_users$"))
     app.add_handler(CallbackQueryHandler(job_action_callback, pattern=r"^bc_(cancel|del)_job_"))
 
     # Block any non-admin messages/callbacks explicitly
