@@ -152,11 +152,9 @@ _POST_WAITING = 2
 # Telegram allows ~30 msg/sec per bot token; cap at 10 users/sec per bot to stay safe.
 BROADCAST_RATE_PER_SEC = max(1, int(os.getenv("BROADCAST_RATE_PER_SEC", "10")))
 BROADCAST_MIN_INTERVAL = 1.0 / BROADCAST_RATE_PER_SEC  # 0.1s per user per bot
-SEND_RESTART_HINT_ON_BOOT = str(
-    os.getenv("SEND_RESTART_HINT_ON_BOOT", "1")
-).strip().lower() not in ("0", "false", "no", "off")
 RESTART_HINT_COOLDOWN_MINUTES = max(0, int(os.getenv("RESTART_HINT_COOLDOWN_MINUTES", "60")))
 _restart_hint_task: asyncio.Task | None = None
+_start_hint_running: bool = False
 _TELEGRAM_MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024  # Bot API file download limit (20 MB)
 
 # ── /stats cooldown ──
@@ -914,6 +912,13 @@ async def _resolve_channel_invite_link(bot, channel_id: int) -> str:
     return link
 
 
+def _format_missing_channels(r1: bool, r2: bool, r3: bool) -> str:
+    missing = ([] if r1 else ['Channel 1']) + ([] if r2 else ['Channel 2']) + ([] if r3 else ['Channel 3'])
+    if len(missing) <= 1:
+        return missing[0] if missing else ''
+    return ', '.join(missing[:-1]) + ' and ' + missing[-1]
+
+
 def _build_join_keyboard(r1: bool, r2: bool, r3: bool = True) -> InlineKeyboardMarkup:
     """Build a join keyboard showing ONLY configured channels the user hasn't joined yet."""
     _load_mandatory_channels_from_env_file()
@@ -1181,8 +1186,7 @@ async def send_random_video(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         all_joined, r1, r2, r3 = await check_channel_membership(context, user_id)
 
         if not all_joined:
-            missing = ([] if r1 else ['Channel 1']) + ([] if r2 else ['Channel 2']) + ([] if r3 else ['Channel 3'])
-            missing_str = ' and '.join(missing)
+            missing_str = _format_missing_channels(r1, r2, r3)
             await context.bot.send_message(
                 chat_id=chat_id,
                 text=f"🔒 **You need to join {missing_str}!**\n\n"
@@ -1322,8 +1326,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     all_joined, r1, r2, r3 = await check_channel_membership(context, user_id)
 
     if not all_joined:
-        missing = ([] if r1 else ['Channel 1']) + ([] if r2 else ['Channel 2']) + ([] if r3 else ['Channel 3'])
-        missing_str = ' and '.join(missing)
+        missing_str = _format_missing_channels(r1, r2, r3)
         await update.message.reply_text(
             f"👋 Welcome {first_name}!\n\n"
             f"🔒 To use this bot, please join **{missing_str}** first.\n\n"
@@ -1501,8 +1504,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     print(f"⚠️ Error editing message: {e}")
         else:
             # Show only the channel(s) the user hasn't joined yet
-            missing = ([] if r1 else ['Channel 1']) + ([] if r2 else ['Channel 2']) + ([] if r3 else ['Channel 3'])
-            missing_str = ' and '.join(missing)
+            missing_str = _format_missing_channels(r1, r2, r3)
             try:
                 await query.message.edit_text(
                     f"❌ **Still need to join {missing_str}**\n\n"
@@ -2251,6 +2253,7 @@ async def admin_help_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         f"  /broadcast — Send to ALL bots each user started ({BROADCAST_RATE_PER_SEC}/sec per bot)\n"
         "  /post — Post ONLY in the current bot (only users who started this bot)\n"
         "  /post `<slot|@bot>` — Post ONLY in a specific bot (e.g. `/post 5`)\n"
+        f"  /sendstart — Send the compact '/start' Watch Videos hint to all active users ({BROADCAST_RATE_PER_SEC}/sec/bot)\n"
         "  /deletebroadcast — Delete a previously sent broadcast or post\n\n"
         "🧹 *Maintenance*\n"
         "  /cleanvideos — Delete overdue video messages\n"
@@ -3165,6 +3168,7 @@ def _register_bot_handlers(application: Application, fleet_manager: BotFleetMana
     # ── Admin commands (@Deep12048 only) ──
     application.add_handler(CommandHandler("stats", admin_stats_command))
     application.add_handler(CommandHandler("botstatus", admin_botstatus_command))
+    application.add_handler(CommandHandler(["sendstart", "starthint"], admin_send_start_hint_command))
     application.add_handler(CommandHandler("deletebroadcast", admin_delete_broadcast_command))
     application.add_handler(CommandHandler("cleanvideos", admin_clean_videos_command))
     application.add_handler(CommandHandler("videolikes", admin_video_likes_command))
@@ -3288,216 +3292,276 @@ async def _start_single_bot_slot(slot, fleet_manager: BotFleetManager):
 
 async def _send_restart_start_hint(
     fleet: BotFleetManager,
-    delay_sec: float = 5.0,
-    cooldown_minutes: int | None = None,
+    delay_sec: float = 0.0,
+    cooldown_minutes: int = 0,
+    notify_bot=None,
+    status_msg=None,
 ) -> dict:
-    """After video69_bot.py starts/restarts, send compact '/start' hint 1 time only per active user/bot at <=10/s/bot."""
-    if delay_sec > 0:
-        await asyncio.sleep(delay_sec)
+    """Admin on-demand: send compact '/start' hint to all active users across online bots at <=10/s/bot."""
+    global _start_hint_running
+    if _start_hint_running:
+        return {"already_running": True, "sent": 0, "failed": 0, "skipped_blocked": 0, "skipped_recent": 0}
+    _start_hint_running = True
+    try:
+        if delay_sec > 0:
+            await asyncio.sleep(delay_sec)
 
-    if not is_shared_db_ready():
-        logger.warning("⚠️ [RestartHint] Shared DB is not ready — skipping restart hint to prevent duplicate sends.")
-        return {"sent": 0, "failed": 0, "skipped_blocked": 0, "skipped_recent": 0}
+        if not is_shared_db_ready():
+            logger.warning("⚠️ [SendStartHint] Shared DB is not ready — skipping send.")
+            if status_msg is not None:
+                try:
+                    await status_msg.edit_text("⚠️ Shared DB is not ready — cannot send /start hint.")
+                except Exception:
+                    pass
+            return {"sent": 0, "failed": 0, "skipped_blocked": 0, "skipped_recent": 0}
 
-    active_bots: list[dict] = []
-    for slot in (fleet.slots if fleet else []):
-        if slot.status in ("dead", "banned", "stopped"):
-            continue
-        bot_obj = getattr(getattr(slot, "application", None), "bot", None)
-        if bot_obj is None:
-            continue
-        uname = str(slot.username or slot.hint_username or getattr(bot_obj, "username", "") or "").strip().lstrip("@")
-        active_bots.append({
-            "slot": int(slot.slot),
-            "token": slot.token,
-            "username": uname,
-            "key": f"@{uname.lower()}" if uname else "",
-            "bot": bot_obj,
-        })
+        active_bots: list[dict] = []
+        for slot in (fleet.slots if fleet else []):
+            if slot.status in ("dead", "banned", "stopped"):
+                continue
+            bot_obj = getattr(getattr(slot, "application", None), "bot", None)
+            if bot_obj is None:
+                continue
+            uname = str(slot.username or slot.hint_username or getattr(bot_obj, "username", "") or "").strip().lstrip("@")
+            active_bots.append({
+                "slot": int(slot.slot),
+                "token": slot.token,
+                "username": uname,
+                "key": f"@{uname.lower()}" if uname else "",
+                "bot": bot_obj,
+            })
 
-    if not active_bots:
-        return {"sent": 0, "failed": 0, "skipped_blocked": 0, "skipped_recent": 0}
+        if not active_bots:
+            if status_msg is not None:
+                try:
+                    await status_msg.edit_text("⚠️ No active online video bots available.")
+                except Exception:
+                    pass
+            return {"sent": 0, "failed": 0, "skipped_blocked": 0, "skipped_recent": 0}
 
-    eff_cooldown = RESTART_HINT_COOLDOWN_MINUTES if cooldown_minutes is None else int(cooldown_minutes)
-    recently_hinted = await get_recently_hinted_pairs(cooldown_minutes=eff_cooldown) if eff_cooldown > 0 else set()
+        eff_cooldown = max(0, int(cooldown_minutes or 0))
+        recently_hinted = await get_recently_hinted_pairs(cooldown_minutes=eff_cooldown) if eff_cooldown > 0 else set()
 
-    routes, route_stats = await get_user_bot_routes_with_stats(active_only=True)
-    skipped_blocked = int(route_stats.get("skipped_blocked_pairs") or 0)
-    all_uids = list(routes.keys())
+        routes, route_stats = await get_user_bot_routes_with_stats(active_only=True)
+        skipped_blocked = int(route_stats.get("skipped_blocked_pairs") or 0)
+        all_uids = list(routes.keys())
 
-    bots_by_key = {b["key"]: b for b in active_bots if b["key"]}
-    bot_by_token = {b["token"]: b for b in active_bots}
-    buckets: dict[str, list[tuple[int, bool]]] = {b["token"]: [] for b in active_bots}
-    legacy_uids: set[int] = set()
-    skipped_recent = 0
+        bots_by_key = {b["key"]: b for b in active_bots if b["key"]}
+        bot_by_token = {b["token"]: b for b in active_bots}
+        buckets: dict[str, list[tuple[int, bool]]] = {b["token"]: [] for b in active_bots}
+        legacy_uids: set[int] = set()
+        skipped_recent = 0
 
-    for uid in all_uids:
-        known_keys = routes.get(uid, [])
-        matched: list[dict] = []
-        for k in known_keys:
-            entry = bots_by_key.get(k)
-            if entry is not None and entry not in matched:
-                matched.append(entry)
-        if matched:
-            for entry in matched:
-                if (uid, entry["key"]) in recently_hinted:
-                    skipped_recent += 1
-                    continue
-                buckets[entry["token"]].append((uid, False))
-        else:
-            legacy_uids.add(uid)
-            for entry in active_bots:
-                if (uid, entry["key"]) in recently_hinted:
-                    skipped_recent += 1
-                    continue
-                buckets[entry["token"]].append((uid, True))
+        for uid in all_uids:
+            known_keys = routes.get(uid, [])
+            matched: list[dict] = []
+            for k in known_keys:
+                entry = bots_by_key.get(k)
+                if entry is not None and entry not in matched:
+                    matched.append(entry)
+            if matched:
+                for entry in matched:
+                    if (uid, entry["key"]) in recently_hinted:
+                        skipped_recent += 1
+                        continue
+                    buckets[entry["token"]].append((uid, False))
+            else:
+                legacy_uids.add(uid)
+                for entry in active_bots:
+                    if (uid, entry["key"]) in recently_hinted:
+                        skipped_recent += 1
+                        continue
+                    buckets[entry["token"]].append((uid, True))
 
-    total_queued = sum(len(v) for v in buckets.values())
-    if total_queued == 0:
-        logger.info(
-            "🔄 [RestartHint] Nothing to send (pre_skipped_blocked=%d, skipped_already_sent=%d)",
-            skipped_blocked, skipped_recent,
-        )
-        return {"sent": 0, "failed": 0, "skipped_blocked": skipped_blocked, "skipped_recent": skipped_recent}
-
-    hint_text = "🎬 Want to watch videos? Press /start or tap below 👇"
-    hint_kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🎬 Watch Videos", callback_data="next_video")]
-    ])
-
-    def _lbl(entry: dict) -> str:
-        return f"@{entry['username']}" if entry["username"] else f"Slot #{entry['slot']}"
-
-    queue_summary = ", ".join(
-        f"{_lbl(bot_by_token[tok])}={len(items)}" for tok, items in buckets.items() if items
-    )
-    logger.info(
-        "🔄 [RestartHint] START bots=%d active_users=%d legacy=%d pre_skipped=%d skipped_recent=%d queued=%d rate=%d/s/bot [%s]",
-        len(active_bots), len(all_uids), len(legacy_uids), skipped_blocked, skipped_recent,
-        total_queued, BROADCAST_RATE_PER_SEC, queue_summary,
-    )
-
-    t0 = _time.monotonic()
-    sent = 0
-    failed = 0
-    reached_uids: set[int] = set()
-    deactivated: list[int] = []
-    blocked_updates: list[tuple[int, str, str]] = []
-    hinted_pairs: list[tuple[int, str]] = []
-    sent_by_bot: dict[str, int] = {}
-    failed_by_bot: dict[str, int] = {}
-
-    async def _run_bot(bot_tok: str, items: list[tuple[int, bool]]) -> None:
-        nonlocal sent, failed
-        entry = bot_by_token[bot_tok]
-        lbl = _lbl(entry)
-        bot_obj = entry["bot"]
-        b_sent = 0
-        b_fail = 0
-        b_t0 = _time.monotonic()
-        for uid, is_legacy in items:
-            try:
-                await _call_bot_with_rate_limit(
-                    bot_tok,
-                    lambda b=bot_obj, uid=uid: b.send_message(
-                        chat_id=uid,
-                        text=hint_text,
+        total_queued = sum(len(v) for v in buckets.values())
+        if total_queued == 0:
+            logger.info(
+                "🎬 [SendStartHint] Nothing to send (pre_skipped_blocked=%d, skipped_already_sent=%d)",
+                skipped_blocked, skipped_recent,
+            )
+            if status_msg is not None:
+                try:
+                    await status_msg.edit_text(
+                        f"ℹ️ No active users queued to send (pre-skipped blocked: <code>{skipped_blocked:,}</code>).",
                         parse_mode="HTML",
-                        reply_markup=hint_kb,
-                    ),
-                    log_label=f"RestartHint {lbl}",
-                )
-                sent += 1
-                b_sent += 1
-                reached_uids.add(uid)
-                if entry["username"]:
-                    hinted_pairs.append((uid, entry["username"]))
-                if b_sent % 50 == 0:
-                    logger.info("🔄 [RestartHint] PROGRESS %s sent=%d/%d failed=%d", lbl, b_sent, len(items), b_fail)
-                if is_legacy and entry["username"]:
-                    await record_user_bot_reachable(uid, entry["username"])
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                kind = _classify_delivery_error(exc)
-                if kind == "deactivated":
-                    deactivated.append(uid)
-                    if not is_legacy:
+                    )
+                except Exception:
+                    pass
+            return {"sent": 0, "failed": 0, "skipped_blocked": skipped_blocked, "skipped_recent": skipped_recent}
+
+        hint_text = "🎬 Want to watch videos? Press /start or tap below 👇"
+        hint_kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🎬 Watch Videos", callback_data="next_video")]
+        ])
+
+        def _lbl(entry: dict) -> str:
+            return f"@{entry['username']}" if entry["username"] else f"Slot #{entry['slot']}"
+
+        queue_summary = ", ".join(
+            f"{_lbl(bot_by_token[tok])}={len(items)}" for tok, items in buckets.items() if items
+        )
+        logger.info(
+            "🎬 [SendStartHint] START bots=%d active_users=%d legacy=%d pre_skipped=%d skipped_recent=%d queued=%d rate=%d/s/bot [%s]",
+            len(active_bots), len(all_uids), len(legacy_uids), skipped_blocked, skipped_recent,
+            total_queued, BROADCAST_RATE_PER_SEC, queue_summary,
+        )
+
+        t0 = _time.monotonic()
+        sent = 0
+        failed = 0
+        reached_uids: set[int] = set()
+        deactivated: list[int] = []
+        blocked_updates: list[tuple[int, str, str]] = []
+        hinted_pairs: list[tuple[int, str]] = []
+        sent_by_bot: dict[str, int] = {}
+        failed_by_bot: dict[str, int] = {}
+
+        async def _run_bot(bot_tok: str, items: list[tuple[int, bool]]) -> None:
+            nonlocal sent, failed
+            entry = bot_by_token[bot_tok]
+            lbl = _lbl(entry)
+            bot_obj = entry["bot"]
+            b_sent = 0
+            b_fail = 0
+            b_t0 = _time.monotonic()
+            for uid, is_legacy in items:
+                try:
+                    await _call_bot_with_rate_limit(
+                        bot_tok,
+                        lambda b=bot_obj, uid=uid: b.send_message(
+                            chat_id=uid,
+                            text=hint_text,
+                            parse_mode="HTML",
+                            reply_markup=hint_kb,
+                        ),
+                        log_label=f"SendStartHint {lbl}",
+                    )
+                    sent += 1
+                    b_sent += 1
+                    reached_uids.add(uid)
+                    if entry["username"]:
+                        hinted_pairs.append((uid, entry["username"]))
+                    if b_sent % 50 == 0:
+                        logger.info("🎬 [SendStartHint] PROGRESS %s sent=%d/%d failed=%d", lbl, b_sent, len(items), b_fail)
+                    if is_legacy and entry["username"]:
+                        await record_user_bot_reachable(uid, entry["username"])
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    kind = _classify_delivery_error(exc)
+                    if kind == "deactivated":
+                        deactivated.append(uid)
+                        if not is_legacy:
+                            failed += 1
+                            b_fail += 1
+                    elif is_legacy and kind == "unreachable":
+                        continue
+                    else:
                         failed += 1
                         b_fail += 1
-                elif is_legacy and kind == "unreachable":
-                    continue
-                else:
-                    failed += 1
-                    b_fail += 1
-                    if kind == "unreachable" and entry["username"]:
-                        blocked_updates.append((uid, entry["username"], "blocked"))
-        sent_by_bot[lbl] = b_sent
-        failed_by_bot[lbl] = b_fail
-        logger.info(
-            "🤖 [RestartHint] BOT DONE %s sent=%d failed=%d queued=%d elapsed=%.2fs",
-            lbl, b_sent, b_fail, len(items), _time.monotonic() - b_t0,
-        )
+                        if kind == "unreachable" and entry["username"]:
+                            blocked_updates.append((uid, entry["username"], "blocked"))
+            sent_by_bot[lbl] = b_sent
+            failed_by_bot[lbl] = b_fail
+            logger.info(
+                "🤖 [SendStartHint] BOT DONE %s sent=%d failed=%d queued=%d elapsed=%.2fs",
+                lbl, b_sent, b_fail, len(items), _time.monotonic() - b_t0,
+            )
 
-    try:
-        await asyncio.gather(*[_run_bot(tok, items) for tok, items in buckets.items() if items])
-    except asyncio.CancelledError:
+        try:
+            await asyncio.gather(*[_run_bot(tok, items) for tok, items in buckets.items() if items])
+        except asyncio.CancelledError:
+            if hinted_pairs:
+                await record_start_hint_sent_batch(hinted_pairs)
+            logger.info("🛑 [SendStartHint] Cancelled during shutdown (sent so far=%d)", sent)
+            raise
+
         if hinted_pairs:
             await record_start_hint_sent_batch(hinted_pairs)
-        logger.info("🛑 [RestartHint] Cancelled during shutdown (sent so far=%d)", sent)
-        raise
+        newly_blocked = await mark_user_bot_status_batch(blocked_updates) if blocked_updates else 0
+        if legacy_uids:
+            await mark_legacy_users_probed_batch(list(legacy_uids))
+        if deactivated:
+            batch_remove_users(deactivated)
 
-    if hinted_pairs:
-        await record_start_hint_sent_batch(hinted_pairs)
-    newly_blocked = await mark_user_bot_status_batch(blocked_updates) if blocked_updates else 0
-    if legacy_uids:
-        await mark_legacy_users_probed_batch(list(legacy_uids))
-    if deactivated:
-        batch_remove_users(deactivated)
+        elapsed = _time.monotonic() - t0
+        per_bot_log = ", ".join(
+            f"{lbl}=sent:{sent_by_bot.get(lbl, 0)}/fail:{failed_by_bot.get(lbl, 0)}"
+            for lbl in dict.fromkeys(list(sent_by_bot.keys()) + list(failed_by_bot.keys()))
+        )
+        logger.info(
+            "✅ [SendStartHint] DONE sent=%d unique_users=%d failed=%d pre_skipped=%d skipped_recent=%d newly_blocked=%d removed=%d elapsed=%.2fs [%s]",
+            sent, len(reached_uids), failed, skipped_blocked, skipped_recent, newly_blocked, len(set(deactivated)), elapsed, per_bot_log,
+        )
 
-    elapsed = _time.monotonic() - t0
-    per_bot_log = ", ".join(
-        f"{lbl}=sent:{sent_by_bot.get(lbl, 0)}/fail:{failed_by_bot.get(lbl, 0)}"
-        for lbl in dict.fromkeys(list(sent_by_bot.keys()) + list(failed_by_bot.keys()))
-    )
-    logger.info(
-        "✅ [RestartHint] DONE sent=%d unique_users=%d failed=%d pre_skipped=%d skipped_recent=%d newly_blocked=%d removed=%d elapsed=%.2fs [%s]",
-        sent, len(reached_uids), failed, skipped_blocked, skipped_recent, newly_blocked, len(set(deactivated)), elapsed, per_bot_log,
-    )
-
-    try:
         bot_lines = "\n".join(
             f"  • {html.escape(lbl)}: <code>{sent_by_bot.get(lbl, 0):,}</code> sent / <code>{failed_by_bot.get(lbl, 0):,}</code> failed"
             for lbl in dict.fromkeys(list(sent_by_bot.keys()) + list(failed_by_bot.keys()))
         )
-        await active_bots[0]["bot"].send_message(
-            chat_id=ADMIN_USER_ID,
-            text=(
-                "🔄 <b>Bot Restart '/start' Hint Complete!</b>\n\n"
-                f"  📬 Sent: <code>{sent:,}</code> (unique users: <code>{len(reached_uids):,}</code>)\n"
-                f"  ⏭️ Pre-Skipped Blocked: <code>{skipped_blocked:,}</code> | 🕒 Already Sent: <code>{skipped_recent:,}</code>\n"
-                f"  🚫 Newly Blocked: <code>{newly_blocked:,}</code> | ❌ Failed: <code>{failed:,}</code>\n"
-                f"  🔕 Deactivated Removed: <code>{len(set(deactivated)):,}</code> | ⏱️ Elapsed: <code>{elapsed:.1f}s</code>\n\n"
-                f"{bot_lines}"
-            ),
-            parse_mode="HTML",
+        summary_html = (
+            "✅ <b>'/start' Hint Broadcast Complete!</b>\n\n"
+            f"  📬 Sent: <code>{sent:,}</code> (unique users: <code>{len(reached_uids):,}</code>)\n"
+            f"  ⏭️ Pre-Skipped Blocked: <code>{skipped_blocked:,}</code> | 🚫 Newly Blocked: <code>{newly_blocked:,}</code>\n"
+            f"  ❌ Failed: <code>{failed:,}</code> | 🔕 Deactivated Removed: <code>{len(set(deactivated)):,}</code>\n"
+            f"  ⚡ Rate Limit: <code>{BROADCAST_RATE_PER_SEC} users/sec per bot</code> | ⏱️ <code>{elapsed:.1f}s</code>\n\n"
+            f"{bot_lines}"
         )
-    except Exception:
-        pass
+        try:
+            if status_msg is not None:
+                await status_msg.edit_text(summary_html, parse_mode="HTML")
+            else:
+                target_notify = notify_bot or active_bots[0]["bot"]
+                await target_notify.send_message(chat_id=ADMIN_USER_ID, text=summary_html, parse_mode="HTML")
+        except Exception:
+            pass
 
-    return {
-        "sent": sent,
-        "unique": len(reached_uids),
-        "failed": failed,
-        "skipped_blocked": skipped_blocked,
-        "skipped_recent": skipped_recent,
-        "newly_blocked": newly_blocked,
-    }
+        return {
+            "sent": sent,
+            "unique": len(reached_uids),
+            "failed": failed,
+            "skipped_blocked": skipped_blocked,
+            "skipped_recent": skipped_recent,
+            "newly_blocked": newly_blocked,
+        }
+    finally:
+        _start_hint_running = False
+
+
+async def admin_send_start_hint_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin-only: /sendstart (or /starthint) — send compact '/start' Watch Videos hint to all active users anytime."""
+    global _restart_hint_task
+    if not _is_admin(update.effective_user.id):
+        await update.message.reply_text("⛔ You are not authorized to use this command.")
+        return
+
+    if _start_hint_running:
+        await update.message.reply_text("⏳ A '/start' hint broadcast is already running!")
+        return
+
+    if not _fleet_manager or not _fleet_manager.slots:
+        await update.message.reply_text("⚠️ Fleet manager is not initialized.")
+        return
+
+    status_msg = await update.message.reply_text(
+        f"⏳ Sending compact <b>'/start'</b> Watch Videos hint to all active users across online bots "
+        f"(<code>{BROADCAST_RATE_PER_SEC} users/sec per bot</code>)…",
+        parse_mode="HTML",
+    )
+    _restart_hint_task = asyncio.create_task(
+        _send_restart_start_hint(
+            _fleet_manager,
+            delay_sec=0.0,
+            cooldown_minutes=0,
+            notify_bot=context.bot,
+            status_msg=status_msg,
+        ),
+        name="manual_send_start_hint",
+    )
 
 
 async def _async_main():
     """Run all configured bots (1..N) concurrently in one asyncio event loop."""
-    global _fleet_manager, _primary_bot_token, _restart_hint_task
+    global _fleet_manager, _primary_bot_token
 
     boot_iso = _now_utc().isoformat()
     configs = load_bot_configs()
@@ -3531,13 +3595,6 @@ async def _async_main():
         )
     print(f"   Admin Bot Alerts: @videos69Admin_Bot → UID {ADMIN_USER_ID}")
     print("=" * 60, flush=True)
-
-    if started > 0 and SEND_RESTART_HINT_ON_BOOT:
-        _restart_hint_task = asyncio.create_task(
-            _send_restart_start_hint(fleet, delay_sec=5.0),
-            name="startup_restart_hint",
-        )
-        logger.info("🔄 Scheduled post-restart '/start' hint across %d online bot(s) (in 5s)", started)
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()

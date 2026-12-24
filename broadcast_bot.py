@@ -129,6 +129,7 @@ _db_path_override: Optional[str] = None
 _scheduler_task: Optional[asyncio.Task] = None
 _broadcast_app: Optional[Application] = None
 _check_users_running: bool = False
+_manual_hint_running: bool = False
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -2012,6 +2013,242 @@ async def _run_user_status_check(admin_bot) -> dict[str, int]:
         _check_users_running = False
 
 
+async def _run_manual_start_hint(admin_bot) -> dict[str, int]:
+    """Admin on-demand: send compact '/start' Watch Videos hint to all active users across all video bots."""
+    global _manual_hint_running
+    if _manual_hint_running:
+        return {"already_running": 1}
+    _manual_hint_running = True
+    try:
+        target_bots = await _bot_pool.get_active_video_bots()
+        if not target_bots:
+            if admin_bot is not None:
+                await admin_bot.send_message(
+                    chat_id=ADMIN_USER_ID,
+                    text="⚠️ No active video bots found in <code>.env</code>.",
+                    parse_mode="HTML",
+                )
+            return {"sent": 0, "failed": 0}
+
+        routes, route_stats = await premium_sync.get_user_bot_routes_with_stats(active_only=True)
+        pre_skipped = int(route_stats.get("skipped_blocked_pairs") or 0)
+        bots_by_key = {b["key"]: b for b in target_bots if b["key"]}
+        bot_by_token = {b["token"]: b for b in target_bots}
+
+        buckets: dict[str, list[tuple[int, bool]]] = {b["token"]: [] for b in target_bots}
+        legacy_uids: set[int] = set()
+        for uid, known_keys in routes.items():
+            clean_keys = [k for k in known_keys if k != "@videos69_broadcast_bot"]
+            if known_keys and not clean_keys:
+                continue
+            matched: list[dict[str, Any]] = []
+            for k in clean_keys:
+                entry = bots_by_key.get(k)
+                if entry is not None and entry not in matched:
+                    matched.append(entry)
+            if matched:
+                for entry in matched:
+                    buckets[entry["token"]].append((uid, False))
+            else:
+                legacy_uids.add(uid)
+                for entry in target_bots:
+                    buckets[entry["token"]].append((uid, True))
+
+        total_queued = sum(len(v) for v in buckets.values())
+        if total_queued == 0:
+            if admin_bot is not None:
+                await admin_bot.send_message(
+                    chat_id=ADMIN_USER_ID,
+                    text=f"ℹ️ No active deliverable users queued (pre-skipped blocked: <code>{pre_skipped:,}</code>).",
+                    parse_mode="HTML",
+                )
+            return {"sent": 0, "failed": 0}
+
+        hint_text, hint_kb = _build_post_broadcast_hint()
+
+        def _bot_lbl(entry: dict[str, Any]) -> str:
+            return f"@{entry['username']}" if entry["username"] else f"Slot #{entry['slot']}"
+
+        queue_counts = {_bot_lbl(bot_by_token[tok]): len(items) for tok, items in buckets.items() if items}
+        sent_by_bot: dict[str, int] = {lbl: 0 for lbl in queue_counts}
+        failed_by_bot: dict[str, int] = {lbl: 0 for lbl in queue_counts}
+        sent = 0
+        failed = 0
+        done = 0
+        reached_uids: set[int] = set()
+        deactivated: list[int] = []
+        blocked_updates: list[tuple[int, str, str]] = []
+        hinted_pairs: list[tuple[int, str]] = []
+        t_start = _time.monotonic()
+
+        logger.info(
+            "🎬 [ManualStartHint] START bots=%d queued=%d pre_skipped=%d rate=%d/s/bot",
+            len(target_bots), total_queued, pre_skipped, BROADCAST_RATE_PER_SEC,
+        )
+
+        def _render_live() -> str:
+            elapsed_s = int(_time.monotonic() - t_start)
+            bar = _progress_bar(done, total_queued)
+            bot_lines = "\n".join(
+                f"  • {html.escape(lbl)}: <code>{sent_by_bot[lbl]:,}/{queue_counts[lbl]:,}</code> sent"
+                + (f" (fail: <code>{failed_by_bot[lbl]}</code>)" if failed_by_bot[lbl] else "")
+                for lbl in queue_counts
+            )
+            return (
+                "🎬 <b>SENDING '/start' HINT — LIVE STATUS</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                f"📊 <b>Progress:</b> <code>{bar}</code>\n"
+                f"📬 <b>Sent:</b> <code>{sent:,}</code> / <code>{total_queued:,}</code> "
+                f"(unique: <code>{len(reached_uids):,}</code>)\n"
+                f"❌ <b>Failed:</b> <code>{failed:,}</code> | ⏱️ <code>{elapsed_s}s</code>\n\n"
+                f"🤖 <b>Per-Bot Live Breakdown:</b>\n{bot_lines}"
+            )
+
+        status_msg = None
+        if admin_bot is not None:
+            try:
+                status_msg = await admin_bot.send_message(
+                    chat_id=ADMIN_USER_ID, text=_render_live(), parse_mode="HTML"
+                )
+            except Exception:
+                pass
+
+        stop_evt = asyncio.Event()
+
+        async def _updater() -> None:
+            last_txt = ""
+            while not stop_evt.is_set():
+                try:
+                    await asyncio.wait_for(stop_evt.wait(), timeout=LIVE_STATUS_INTERVAL_SEC)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+                if admin_bot is None or status_msg is None:
+                    continue
+                txt = _render_live()
+                if txt == last_txt:
+                    continue
+                try:
+                    await admin_bot.edit_message_text(
+                        chat_id=ADMIN_USER_ID, message_id=status_msg.message_id, text=txt, parse_mode="HTML"
+                    )
+                    last_txt = txt
+                except Exception:
+                    pass
+
+        upd_task = asyncio.create_task(_updater())
+
+        async def _run_bucket(bot_tok: str, items: list[tuple[int, bool]]) -> None:
+            nonlocal sent, failed, done
+            entry = bot_by_token[bot_tok]
+            lbl = _bot_lbl(entry)
+            bot_obj = entry["bot"]
+            for uid, is_legacy in items:
+                try:
+                    await _call_with_rate_limit(
+                        bot_tok,
+                        lambda b=bot_obj, uid=uid: b.send_message(
+                            chat_id=uid, text=hint_text, parse_mode="HTML", reply_markup=hint_kb
+                        ),
+                        log_label=f"ManualStartHint {lbl}",
+                    )
+                    sent += 1
+                    sent_by_bot[lbl] += 1
+                    reached_uids.add(uid)
+                    if entry["username"]:
+                        hinted_pairs.append((uid, entry["username"]))
+                    if is_legacy and entry["username"]:
+                        await premium_sync.record_user_bot_reachable(uid, entry["username"])
+                except Exception as exc:
+                    kind = _classify_delivery_error(exc)
+                    if kind == "deactivated":
+                        deactivated.append(uid)
+                        if not is_legacy:
+                            failed += 1
+                            failed_by_bot[lbl] += 1
+                    elif is_legacy and kind == "unreachable":
+                        pass
+                    else:
+                        failed += 1
+                        failed_by_bot[lbl] += 1
+                        if kind == "unreachable" and entry["username"]:
+                            blocked_updates.append((uid, entry["username"], "blocked"))
+                finally:
+                    done += 1
+
+        try:
+            await asyncio.gather(*[_run_bucket(btok, items) for btok, items in buckets.items() if items])
+        finally:
+            stop_evt.set()
+            try:
+                await upd_task
+            except Exception:
+                pass
+
+        if hinted_pairs:
+            await premium_sync.record_start_hint_sent_batch(hinted_pairs)
+        newly_blocked = await premium_sync.mark_user_bot_status_batch(blocked_updates) if blocked_updates else 0
+        if legacy_uids:
+            await premium_sync.mark_legacy_users_probed_batch(list(legacy_uids))
+        unique_deactivated = list(dict.fromkeys(deactivated))
+        if unique_deactivated:
+            await premium_sync.delete_shared_users_batch(unique_deactivated)
+
+        elapsed = _time.monotonic() - t_start
+        logger.info(
+            "✅ [ManualStartHint] DONE sent=%d unique=%d failed=%d pre_skipped=%d newly_blocked=%d removed=%d elapsed=%.2fs",
+            sent, len(reached_uids), failed, pre_skipped, newly_blocked, len(unique_deactivated), elapsed,
+        )
+
+        bot_summary = "\n".join(
+            f"  • {html.escape(lbl)}: <code>{sent_by_bot[lbl]:,}</code> sent / <code>{failed_by_bot[lbl]:,}</code> failed"
+            for lbl in queue_counts
+        )
+        done_text = (
+            "✅ <b>'/start' HINT BROADCAST COMPLETE!</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"📬 <b>Sent:</b> <code>{sent:,}</code> (unique users: <code>{len(reached_uids):,}</code>)\n"
+            f"⏭️ <b>Pre-Skipped Blocked:</b> <code>{pre_skipped:,}</code> | 🚫 <b>Newly Blocked:</b> <code>{newly_blocked:,}</code>\n"
+            f"❌ <b>Failed:</b> <code>{failed:,}</code> | 🔕 <b>Deactivated Removed:</b> <code>{len(unique_deactivated):,}</code>\n"
+            f"⚡ <b>Rate Limit:</b> <code>{BROADCAST_RATE_PER_SEC} users/sec per bot</code> | ⏱️ <code>{elapsed:.1f}s</code>\n\n"
+            f"🤖 <b>Per-Bot Results:</b>\n{bot_summary}"
+        )
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Main Menu", callback_data="bc_menu")]])
+        if admin_bot is not None:
+            try:
+                if status_msg is not None:
+                    await admin_bot.edit_message_text(
+                        chat_id=ADMIN_USER_ID, message_id=status_msg.message_id,
+                        text=done_text, parse_mode="HTML", reply_markup=kb,
+                    )
+                else:
+                    await admin_bot.send_message(
+                        chat_id=ADMIN_USER_ID, text=done_text, parse_mode="HTML", reply_markup=kb
+                    )
+            except Exception:
+                pass
+        return {"sent": sent, "unique": len(reached_uids), "failed": failed, "newly_blocked": newly_blocked}
+    finally:
+        _manual_hint_running = False
+
+
+async def send_start_hint_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin-only /sendstart (or /starthint) — send compact '/start' Watch Videos hint anytime."""
+    user = update.effective_user
+    if not user or not _is_admin(user.id):
+        await _deny_non_admin(update)
+        return
+    if _manual_hint_running:
+        if update.callback_query:
+            await update.callback_query.answer("⏳ A '/start' hint broadcast is already running!", show_alert=True)
+        elif update.effective_message:
+            await update.effective_message.reply_text("⏳ A '/start' hint broadcast is already running.")
+        return
+    if update.callback_query:
+        await update.callback_query.answer("🎬 Starting '/start' hint broadcast...")
+    asyncio.create_task(_run_manual_start_hint(context.bot))
+
+
 async def check_users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Admin-only /checkusers — silently verify deliverable vs blocked users before broadcasting."""
     user = update.effective_user
@@ -2052,6 +2289,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("📅 Schedule Broadcast (Select Slot)", callback_data="bc_schedule_start")],
         [InlineKeyboardButton("🚀 Send Broadcast Now", callback_data="bc_send_now_start")],
+        [InlineKeyboardButton("🎬 Send '/start' Hint Now", callback_data="bc_send_start_hint")],
         [InlineKeyboardButton("🔍 Check & Clean User Status (Silent)", callback_data="bc_check_users")],
         [InlineKeyboardButton(f"📋 Scheduled ({sched_cnt}) & Live ({live_cnt})", callback_data="bc_list_jobs")],
         [InlineKeyboardButton(f"🤖 Target Video Bots ({len(video_bots)})", callback_data="bc_list_bots")],
@@ -2068,6 +2306,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "<b>Commands:</b>\n"
         "  • /schedule — Select slot &amp; schedule broadcast\n"
         "  • /now — Send broadcast immediately\n"
+        "  • /sendstart — Send compact '/start' Watch Videos hint anytime\n"
         "  • /checkusers — Silently check &amp; clean blocked/dead users\n"
         "  • /jobs — View, cancel, or early-delete broadcasts\n"
         "  • /bots — Check active video bots &amp; active/blocked counts"
@@ -2617,11 +2856,13 @@ def build_application(token: str) -> Application:
     app.add_handler(CommandHandler(["jobs", "list"], jobs_command))
     app.add_handler(CommandHandler("bots", bots_command))
     app.add_handler(CommandHandler("checkusers", check_users_command))
+    app.add_handler(CommandHandler(["sendstart", "starthint"], send_start_hint_command))
 
     app.add_handler(CallbackQueryHandler(start_command, pattern=r"^bc_menu$"))
     app.add_handler(CallbackQueryHandler(jobs_command, pattern=r"^bc_list_jobs$"))
     app.add_handler(CallbackQueryHandler(bots_command, pattern=r"^bc_list_bots$"))
     app.add_handler(CallbackQueryHandler(check_users_command, pattern=r"^bc_check_users$"))
+    app.add_handler(CallbackQueryHandler(send_start_hint_command, pattern=r"^bc_send_start_hint$"))
     app.add_handler(CallbackQueryHandler(job_action_callback, pattern=r"^bc_(cancel|del)_job_"))
 
     # Block any non-admin messages/callbacks explicitly
